@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import api from "../services/api";
 import {
@@ -6,6 +6,8 @@ import {
   Area,
   BarChart,
   Bar,
+  PieChart,
+  Pie,
   XAxis,
   YAxis,
   CartesianGrid,
@@ -13,247 +15,568 @@ import {
   ResponsiveContainer,
   Cell,
 } from "recharts";
+import { PageHeader } from "../components/layout/PageHeader";
+import { MetricCard } from "../components/ui/MetricCard";
+import { ChartCard } from "../components/ui/ChartCard";
+import { StatusBadge } from "../components/ui/StatusBadge";
+import { RiskBadge } from "../components/ui/RiskBadge";
+import { LoadingSkeleton } from "../components/ui/LoadingSkeleton";
+import { ErrorState } from "../components/ui/ErrorState";
+import { EmptyState } from "../components/ui/EmptyState";
+import {
+  TransactionsIcon,
+  AlertTriangleIcon,
+  CaseFolderIcon,
+  ShieldCheckIcon,
+  ReportsIcon,
+  CalendarIcon,
+  RefreshIcon,
+} from "../components/ui/Icons";
+import {
+  formatCompactCurrency,
+  formatCurrency,
+  formatShortDate,
+  maskAccountIdentifier,
+} from "../utils/formatters";
+
+const DATE_RANGES = [
+  { id: "all", label: "All Time" },
+  { id: "7d", label: "Last 7 Days" },
+  { id: "30d", label: "Last 30 Days" },
+];
+
+const getDateParams = (rangeId) => {
+  if (rangeId === "all") return {};
+  const end = new Date();
+  const start = new Date();
+  if (rangeId === "7d") start.setDate(end.getDate() - 7);
+  if (rangeId === "30d") start.setDate(end.getDate() - 30);
+  return {
+    startDate: start.toISOString().split("T")[0],
+    endDate: end.toISOString().split("T")[0],
+  };
+};
 
 export const Dashboard = () => {
+  const [dateRange, setDateRange] = useState("all");
   const [summary, setSummary] = useState(null);
   const [riskDistribution, setRiskDistribution] = useState(null);
   const [fraudTrends, setFraudTrends] = useState([]);
+  const [recentTransactions, setRecentTransactions] = useState([]);
+  const [recentCases, setRecentCases] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
+  const fetchDashboardData = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    const params = getDateParams(dateRange);
+
+    try {
+      const [sumRes, riskRes, trendsRes, txRes, casesRes] = await Promise.all([
+        api.get("/dashboard/summary", { params }),
+        api.get("/dashboard/risk-distribution", { params }),
+        api.get("/dashboard/fraud-trends", { params }),
+        api.get("/transactions", {
+          params: { limit: 5, sortBy: "createdAt", order: "desc", ...params },
+        }),
+        api.get("/cases", { params: { limit: 4 } }),
+      ]);
+
+      if (sumRes.data.success) setSummary(sumRes.data.data);
+      if (riskRes.data.success) setRiskDistribution(riskRes.data.data);
+      if (trendsRes.data.success) setFraudTrends(trendsRes.data.data || []);
+      if (txRes.data.success) setRecentTransactions(txRes.data.data || []);
+      if (casesRes.data.success) setRecentCases(casesRes.data.data || []);
+    } catch (err) {
+      setError(
+        err.response?.data?.message ||
+          "Failed to load risk analytics. Ensure the backend service is running."
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [dateRange]);
+
   useEffect(() => {
-    const fetchDashboardData = async () => {
-      setLoading(true);
-      setError(null);
-      try {
-        const [sumRes, riskRes, trendsRes] = await Promise.all([
-          api.get("/dashboard/summary"),
-          api.get("/dashboard/risk-distribution"),
-          api.get("/dashboard/fraud-trends"),
-        ]);
-
-        if (sumRes.data.success) setSummary(sumRes.data.data);
-        if (riskRes.data.success) setRiskDistribution(riskRes.data.data);
-        if (trendsRes.data.success) setFraudTrends(trendsRes.data.data || []);
-      } catch (err) {
-        console.error("Dashboard data fetch error:", err);
-        setError("Failed to load dashboard metrics. Ensure backend server is running.");
-      } finally {
-        setLoading(false);
-      }
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) fetchDashboardData();
+    });
+    return () => {
+      active = false;
     };
+  }, [fetchDashboardData]);
 
-    fetchDashboardData();
-  }, []);
+  const riskData = useMemo(
+    () => [
+      {
+        name: "Low (0–30)",
+        count: riskDistribution?.lowRisk || 0,
+        color: "#15803D",
+      },
+      {
+        name: "Medium (31–70)",
+        count: riskDistribution?.mediumRisk || 0,
+        color: "#B45309",
+      },
+      {
+        name: "High (71–100)",
+        count: riskDistribution?.highRisk || 0,
+        color: "#B91C1C",
+      },
+    ],
+    [riskDistribution]
+  );
 
-  if (loading) {
-    return (
-      <div className="min-h-[calc(100vh-64px)] bg-slate-950 p-8 flex items-center justify-center text-slate-400">
-        <div className="flex flex-col items-center space-y-3">
-          <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
-          <p className="text-sm font-medium">Loading FinGuard Intelligence Dashboard...</p>
-        </div>
-      </div>
-    );
-  }
+  const decisionData = useMemo(() => {
+    const decisions = riskDistribution?.decisions || {
+      APPROVE: 0,
+      STEP_UP: 0,
+      DECLINE: 0,
+    };
+    return [
+      { name: "Approve", value: decisions.APPROVE || 0, color: "#15803D" },
+      { name: "Step-Up", value: decisions.STEP_UP || 0, color: "#B45309" },
+      { name: "Decline", value: decisions.DECLINE || 0, color: "#B91C1C" },
+    ];
+  }, [riskDistribution]);
 
-  const riskData = [
-    { name: "Low Risk (0-30)", count: riskDistribution?.lowRisk || 0, color: "#10b981" },
-    { name: "Medium Risk (31-70)", count: riskDistribution?.mediumRisk || 0, color: "#f59e0b" },
-    { name: "High Risk (71-100)", count: riskDistribution?.highRisk || 0, color: "#ef4444" },
-  ];
+  const totalDecisions = decisionData.reduce((acc, item) => acc + item.value, 0);
 
   return (
-    <div className="min-h-[calc(100vh-64px)] bg-slate-950 p-6 lg:p-8 text-slate-100">
-      <div className="max-w-7xl mx-auto space-y-8">
-        {/* Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-slate-800 pb-5">
-          <div>
-            <h1 className="text-2xl font-black text-white tracking-tight flex items-center gap-2">
-              <span>Financial Fraud Monitoring & Analytics</span>
-            </h1>
-            <p className="text-xs text-slate-400 mt-1">
-              Real-time transaction risk screening, machine learning scoring, and active investigation metrics.
-            </p>
-          </div>
-
-          <div className="flex items-center space-x-3">
-            <Link
-              to="/bank"
-              className="text-xs bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-3 py-2 rounded-lg transition-colors shadow-sm flex items-center gap-1.5"
+    <div className="space-y-6">
+      <PageHeader
+        title="Financial Risk Overview"
+        description="Real-time transaction screening metrics, ML/rule-engine risk distribution, and active fraud operations."
+        actions={
+          <>
+            <div
+              className="inline-flex items-center bg-white border border-[#E7E2DE] rounded-lg p-1 shadow-2xs"
+              role="group"
+              aria-label="Date range filter"
             >
-              <span>💳 Test In Simulator</span>
-            </Link>
-            <Link
+              <span className="pl-2 pr-1 text-[#78716C]" aria-hidden="true">
+                <CalendarIcon className="w-3.5 h-3.5" />
+              </span>
+              {DATE_RANGES.map((range) => (
+                <button
+                  key={range.id}
+                  type="button"
+                  onClick={() => setDateRange(range.id)}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                    dateRange === range.id
+                      ? "bg-[#620902] text-white"
+                      : "text-[#57534E] hover:text-[#1F1B19] hover:bg-[#FAF8F6]"
+                  }`}
+                >
+                  {range.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={fetchDashboardData}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-[#E7E2DE] hover:bg-[#FAF8F6] text-xs font-medium text-[#1F1B19] rounded-lg transition-colors disabled:opacity-50"
+            >
+              <RefreshIcon className="w-3.5 h-3.5" />
+              <span>Refresh</span>
+            </button>
+          </>
+        }
+      />
+
+      {error && (
+        <ErrorState
+          title="Dashboard metrics unavailable"
+          message={error}
+          onRetry={fetchDashboardData}
+        />
+      )}
+
+      {loading && !summary ? (
+        <LoadingSkeleton rows={2} />
+      ) : (
+        <>
+          {/* KPI Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+            <MetricCard
+              label="Transactions Screened"
+              value={(summary?.totalTransactions ?? 0).toLocaleString("en-IN")}
+              subtext="Total inbound screening records"
+              icon={TransactionsIcon}
+              tone="primary"
               to="/transactions"
-              className="text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium px-3 py-2 rounded-lg transition-colors"
+              linkLabel="Explore transactions"
+            />
+            <MetricCard
+              label="Screened Volume"
+              value={formatCompactCurrency(summary?.totalVolume ?? 0)}
+              subtext={formatCurrency(summary?.totalVolume ?? 0)}
+              icon={ReportsIcon}
+              tone="neutral"
+            />
+            <MetricCard
+              label="High-Risk Flagged"
+              value={(summary?.fraudTransactions ?? 0).toLocaleString("en-IN")}
+              subtext={`${summary?.fraudRate ?? 0}% classified high risk`}
+              icon={ShieldCheckIcon}
+              tone="danger"
+            />
+            <MetricCard
+              label="Open Fraud Alerts"
+              value={(summary?.openAlerts ?? 0).toLocaleString("en-IN")}
+              subtext={`${summary?.totalAlerts ?? 0} total alerts logged`}
+              icon={AlertTriangleIcon}
+              tone="warning"
+              to="/alerts"
+              linkLabel="Triage alerts"
+            />
+            <MetricCard
+              label="Open Investigations"
+              value={(summary?.pendingCases ?? 0).toLocaleString("en-IN")}
+              subtext={`${summary?.resolvedCases ?? 0} resolved cases`}
+              icon={CaseFolderIcon}
+              tone="neutral"
+              to="/cases"
+              linkLabel="Open case queue"
+            />
+          </div>
+
+          {/* Primary Charts Grid */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <ChartCard
+              title="High-Risk Flagged Activity"
+              subtitle="Daily volume of transactions classified as FRAUD by ML inference or fallback rules."
+              className="lg:col-span-5"
             >
-              View Transactions &rarr;
-            </Link>
-          </div>
-        </div>
+              <div className="h-64 w-full">
+                {fraudTrends.length > 0 ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={fraudTrends}>
+                      <defs>
+                        <linearGradient id="fgTrendGrad" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%" stopColor="#620902" stopOpacity={0.22} />
+                          <stop offset="95%" stopColor="#620902" stopOpacity={0.0} />
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#EDE8E4" vertical={false} />
+                      <XAxis
+                        dataKey="date"
+                        stroke="#78716C"
+                        tick={{ fontSize: 11, fill: "#78716C" }}
+                        tickLine={false}
+                        axisLine={{ stroke: "#E7E2DE" }}
+                      />
+                      <YAxis
+                        stroke="#78716C"
+                        tick={{ fontSize: 11, fill: "#78716C" }}
+                        tickLine={false}
+                        axisLine={false}
+                        allowDecimals={false}
+                      />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: "#FFFFFF",
+                          borderColor: "#E7E2DE",
+                          borderRadius: "10px",
+                          fontSize: "12px",
+                          color: "#1F1B19",
+                          boxShadow: "0 4px 12px rgba(31,27,25,0.08)",
+                        }}
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="fraudCount"
+                        name="High-Risk Flagged"
+                        stroke="#620902"
+                        strokeWidth={2}
+                        fillOpacity={1}
+                        fill="url(#fgTrendGrad)"
+                      />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <EmptyState
+                    icon={ReportsIcon}
+                    title="No high-risk trend data"
+                    description="No transactions classified as high risk in the selected period."
+                  />
+                )}
+              </div>
+            </ChartCard>
 
-        {error && (
-          <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 p-4 rounded-lg text-sm">
-            {error}
-          </div>
-        )}
-
-        {/* KPI Cards Grid */}
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 shadow-sm">
-            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-              Total Screened
-            </span>
-            <div className="mt-2 text-2xl font-black text-white">
-              {summary?.totalTransactions?.toLocaleString() ?? 0}
-            </div>
-            <span className="text-[10px] text-slate-500">Live transactions recorded</span>
-          </div>
-
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 shadow-sm">
-            <span className="text-[11px] font-bold text-rose-400 uppercase tracking-wider">
-              Fraud Detected
-            </span>
-            <div className="mt-2 text-2xl font-black text-rose-400">
-              {summary?.fraudTransactions?.toLocaleString() ?? 0}
-            </div>
-            <span className="text-[10px] text-slate-500">High-risk transactions declined</span>
-          </div>
-
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 shadow-sm">
-            <span className="text-[11px] font-bold text-amber-400 uppercase tracking-wider">
-              Fraud Rate
-            </span>
-            <div className="mt-2 text-2xl font-black text-amber-400">
-              {summary?.fraudRate ?? 0}%
-            </div>
-            <span className="text-[10px] text-slate-500">Ratio of total throughput</span>
-          </div>
-
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 shadow-sm">
-            <span className="text-[11px] font-bold text-blue-400 uppercase tracking-wider">
-              Open Alerts
-            </span>
-            <div className="mt-2 text-2xl font-black text-blue-400">
-              {summary?.openAlerts ?? 0}
-            </div>
-            <Link to="/alerts" className="text-[10px] text-blue-400 hover:underline">
-              Review active alerts &rarr;
-            </Link>
-          </div>
-
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 shadow-sm col-span-2 sm:col-span-1">
-            <span className="text-[11px] font-bold text-purple-400 uppercase tracking-wider">
-              Active Cases
-            </span>
-            <div className="mt-2 text-2xl font-black text-purple-400">
-              {summary?.pendingCases ?? 0}
-            </div>
-            <Link to="/cases" className="text-[10px] text-purple-400 hover:underline">
-              View investigation cases &rarr;
-            </Link>
-          </div>
-        </div>
-
-        {/* Charts Grid */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Fraud Trends Chart */}
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-sm">
-            <h3 className="text-sm font-bold text-white mb-1">
-              Fraud Activity Trends Over Time
-            </h3>
-            <p className="text-xs text-slate-400 mb-4">
-              Daily frequency of transactions classified as FRAUD by AI & Rule Engine.
-            </p>
-
-            <div className="h-64 w-full">
-              {fraudTrends.length > 0 ? (
+            <ChartCard
+              title="Risk Score Distribution"
+              subtitle="Screened transactions grouped by risk score band (0–100)."
+              className="lg:col-span-4"
+            >
+              <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={fraudTrends}>
-                    <defs>
-                      <linearGradient id="fraudGradient" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#ef4444" stopOpacity={0.4} />
-                        <stop offset="95%" stopColor="#ef4444" stopOpacity={0.0} />
-                      </linearGradient>
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                    <XAxis dataKey="date" stroke="#64748b" tick={{ fontSize: 11 }} />
-                    <YAxis stroke="#64748b" tick={{ fontSize: 11 }} allowDecimals={false} />
+                  <BarChart data={riskData} barSize={36}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#EDE8E4" vertical={false} />
+                    <XAxis
+                      dataKey="name"
+                      interval={0}
+                      stroke="#78716C"
+                      tick={{ fontSize: 11, fill: "#78716C" }}
+                      tickLine={false}
+                      axisLine={{ stroke: "#E7E2DE" }}
+                    />
+                    <YAxis
+                      stroke="#78716C"
+                      tick={{ fontSize: 11, fill: "#78716C" }}
+                      tickLine={false}
+                      axisLine={false}
+                      allowDecimals={false}
+                    />
                     <Tooltip
-                      contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155", borderRadius: "8px" }}
-                      labelStyle={{ color: "#94a3b8" }}
+                      contentStyle={{
+                        backgroundColor: "#FFFFFF",
+                        borderColor: "#E7E2DE",
+                        borderRadius: "10px",
+                        fontSize: "12px",
+                        color: "#1F1B19",
+                      }}
                     />
-                    <Area
-                      type="monotone"
-                      dataKey="fraudCount"
-                      name="Fraud Count"
-                      stroke="#ef4444"
-                      strokeWidth={2}
-                      fillOpacity={1}
-                      fill="url(#fraudGradient)"
-                    />
-                  </AreaChart>
+                    <Bar dataKey="count" name="Transactions" radius={[6, 6, 0, 0]}>
+                      {riskData.map((entry, idx) => (
+                        <Cell key={`risk-cell-${idx}`} fill={entry.color} />
+                      ))}
+                    </Bar>
+                  </BarChart>
                 </ResponsiveContainer>
+              </div>
+            </ChartCard>
+
+            <ChartCard
+              title="Screening Decisions"
+              subtitle="Decision mix returned to external payment callers."
+              className="lg:col-span-3"
+            >
+              {totalDecisions > 0 ? (
+                <div className="h-64 flex flex-col justify-between">
+                  <div className="h-40 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie
+                          data={decisionData}
+                          dataKey="value"
+                          nameKey="name"
+                          cx="50%"
+                          cy="50%"
+                          innerRadius={40}
+                          outerRadius={62}
+                          paddingAngle={3}
+                        >
+                          {decisionData.map((entry, idx) => (
+                            <Cell key={`dec-cell-${idx}`} fill={entry.color} />
+                          ))}
+                        </Pie>
+                        <Tooltip
+                          contentStyle={{
+                            backgroundColor: "#FFFFFF",
+                            borderColor: "#E7E2DE",
+                            borderRadius: "10px",
+                            fontSize: "12px",
+                          }}
+                        />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <div className="space-y-1.5 pt-2 border-t border-[#F0ECE8]">
+                    {decisionData.map((item) => (
+                      <div
+                        key={item.name}
+                        className="flex items-center justify-between text-xs"
+                      >
+                        <span className="flex items-center gap-2 text-[#57534E]">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full"
+                            style={{ backgroundColor: item.color }}
+                            aria-hidden="true"
+                          />
+                          <span>{item.name}</span>
+                        </span>
+                        <span className="font-semibold text-[#1F1B19] tabular-nums">
+                          {item.value.toLocaleString("en-IN")}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               ) : (
-                <div className="h-full flex items-center justify-center text-slate-500 text-xs">
-                  No time-series fraud events logged yet. Execute simulated payments to populate trends.
+                <EmptyState
+                  icon={ShieldCheckIcon}
+                  title="No decisions recorded"
+                  description="Submit screening evaluations via API to view decision breakdown."
+                />
+              )}
+            </ChartCard>
+          </div>
+
+          {/* Recent Transactions & Active Investigations */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <ChartCard
+              title="Recent Screened Transactions"
+              subtitle="Latest inbound evaluations with masked account identifiers."
+              className="lg:col-span-7"
+              action={
+                <Link
+                  to="/transactions"
+                  className="text-xs font-medium text-[#620902] hover:text-[#CD5424]"
+                >
+                  View all &rarr;
+                </Link>
+              }
+            >
+              {recentTransactions.length === 0 ? (
+                <EmptyState
+                  icon={TransactionsIcon}
+                  title="No transactions found"
+                  description="No transaction records match the selected time window."
+                />
+              ) : (
+                <div className="overflow-x-auto -mx-5 px-5">
+                  <table className="min-w-full divide-y divide-[#F0ECE8] text-left text-xs">
+                    <thead>
+                      <tr className="text-[11px] font-semibold uppercase tracking-wider text-[#78716C]">
+                        <th className="py-2.5 pr-3">Transaction</th>
+                        <th className="py-2.5 px-3">Parties</th>
+                        <th className="py-2.5 px-3">Amount</th>
+                        <th className="py-2.5 px-3">Risk</th>
+                        <th className="py-2.5 pl-3 text-right">Decision</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#F0ECE8]">
+                      {recentTransactions.map((tx) => (
+                        <tr key={tx.id} className="hover:bg-[#FAF8F6]">
+                          <td className="py-3 pr-3">
+                            <span className="font-mono font-medium text-[#1F1B19] block">
+                              {tx.transactionId}
+                            </span>
+                            <span className="text-[11px] text-[#78716C]">
+                              {tx.transactionType} &middot; {formatShortDate(tx.createdAt)}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 font-mono text-[11px] text-[#57534E] whitespace-nowrap">
+                            {maskAccountIdentifier(tx.senderAccountNumber)} &rarr;{" "}
+                            {maskAccountIdentifier(tx.receiverAccountNumber)}
+                          </td>
+                          <td className="py-3 px-3 font-semibold text-[#1F1B19] tabular-nums whitespace-nowrap">
+                            {formatCurrency(tx.amount, tx.currency)}
+                          </td>
+                          <td className="py-3 px-3">
+                            <RiskBadge
+                              score={tx.riskAssessment?.riskScore}
+                              category={tx.riskAssessment?.prediction}
+                            />
+                          </td>
+                          <td className="py-3 pl-3 text-right">
+                            <StatusBadge
+                              value={tx.screeningDecision || tx.status}
+                            />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               )}
-            </div>
+            </ChartCard>
+
+            <ChartCard
+              title="Active Investigation Queue"
+              subtitle="Cases opened automatically for high-risk declined transactions."
+              className="lg:col-span-5"
+              action={
+                <Link
+                  to="/cases"
+                  className="text-xs font-medium text-[#620902] hover:text-[#CD5424]"
+                >
+                  Open workspace &rarr;
+                </Link>
+              }
+            >
+              {recentCases.length === 0 ? (
+                <EmptyState
+                  icon={CaseFolderIcon}
+                  title="No investigation cases"
+                  description="Cases are created when high-risk transactions are flagged."
+                />
+              ) : (
+                <div className="space-y-3">
+                  {recentCases.map((c) => (
+                    <Link
+                      key={c.id}
+                      to={`/cases?caseNumber=${encodeURIComponent(c.caseNumber)}`}
+                      className="block p-3.5 rounded-xl border border-[#E7E2DE] bg-[#FAF8F6]/60 hover:bg-[#FAF8F6] hover:border-[#D6CFC9] transition-colors"
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <span className="font-mono text-xs font-semibold text-[#1F1B19]">
+                          {c.caseNumber}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <StatusBadge value={c.priority} />
+                          <StatusBadge value={c.status} />
+                        </div>
+                      </div>
+                      <p className="text-xs text-[#57534E] line-clamp-2 leading-relaxed">
+                        {c.description}
+                      </p>
+                      <div className="mt-2 flex items-center justify-between text-[11px] text-[#78716C]">
+                        <span>Assignee: {c.assignedTo?.name || "Unassigned"}</span>
+                        <span>{formatShortDate(c.openedAt || c.createdAt)}</span>
+                      </div>
+                    </Link>
+                  ))}
+                </div>
+              )}
+            </ChartCard>
           </div>
 
-          {/* Risk Distribution Chart */}
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-sm">
-            <h3 className="text-sm font-bold text-white mb-1">
-              Risk Score Distribution
-            </h3>
-            <p className="text-xs text-slate-400 mb-4">
-              Categorization across Low (&lt;30), Medium (31-70), and High (71+) risk scores.
+          {/* Screening Policy Semantics Reference */}
+          <section className="bg-white border border-[#E7E2DE] rounded-xl p-5 shadow-[0_1px_2px_rgba(31,27,25,0.04)]">
+            <h2 className="text-sm font-semibold text-[#1F1B19]">
+              Screening Decision Policy
+            </h2>
+            <p className="text-xs text-[#78716C] mt-0.5 mb-4">
+              FinGuard AI evaluates fraud risk independently and returns a decision to the integrating institution, which retains control over customer authentication and settlement.
             </p>
-
-            <div className="h-64 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={riskData}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                  <XAxis dataKey="name" stroke="#64748b" tick={{ fontSize: 11 }} />
-                  <YAxis stroke="#64748b" tick={{ fontSize: 11 }} allowDecimals={false} />
-                  <Tooltip
-                    contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155", borderRadius: "8px" }}
-                    labelStyle={{ color: "#94a3b8" }}
-                  />
-                  <Bar dataKey="count" name="Transactions" radius={[4, 4, 0, 0]}>
-                    {riskData.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={entry.color} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="p-3.5 rounded-xl bg-[#FAF8F6] border border-[#E7E2DE]">
+                <div className="flex items-center justify-between mb-1.5">
+                  <StatusBadge value="APPROVE" />
+                  <span className="text-[11px] font-mono text-[#78716C]">Score 0–30</span>
+                </div>
+                <p className="text-xs text-[#57534E] leading-relaxed">
+                  Low fraud risk detected. FinGuard marks the transaction as screened; the external institution decides final settlement.
+                </p>
+              </div>
+              <div className="p-3.5 rounded-xl bg-[#FAF8F6] border border-[#E7E2DE]">
+                <div className="flex items-center justify-between mb-1.5">
+                  <StatusBadge value="STEP_UP" />
+                  <span className="text-[11px] font-mono text-[#78716C]">Score 31–70</span>
+                </div>
+                <p className="text-xs text-[#57534E] leading-relaxed">
+                  Intermediate risk detected. Recommends additional customer verification by the external institution; transaction enters review.
+                </p>
+              </div>
+              <div className="p-3.5 rounded-xl bg-[#FAF8F6] border border-[#E7E2DE]">
+                <div className="flex items-center justify-between mb-1.5">
+                  <StatusBadge value="DECLINE" />
+                  <span className="text-[11px] font-mono text-[#78716C]">Score 71+ / Rule</span>
+                </div>
+                <p className="text-xs text-[#57534E] leading-relaxed">
+                  High fraud risk detected. Recommends blocking the payment and automatically opens a fraud alert and investigation case.
+                </p>
+              </div>
             </div>
-          </div>
-        </div>
-
-        {/* Quick Screening Architecture Summary */}
-        <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 text-xs text-slate-400">
-          <h4 className="text-sm font-bold text-slate-200 mb-2">
-            🛡️ FinGuard Active Screening Architecture
-          </h4>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-3">
-            <div className="bg-slate-800/40 p-3 rounded-lg border border-slate-700/50">
-              <span className="font-semibold text-emerald-400 block mb-1">1. Low Risk (&lt;30)</span>
-              <p>Immediate <strong>APPROVE</strong> decision. Forwards to bank processor for atomic debit & credit.</p>
-            </div>
-            <div className="bg-slate-800/40 p-3 rounded-lg border border-slate-700/50">
-              <span className="font-semibold text-amber-400 block mb-1">2. Intermediate Risk (31-70)</span>
-              <p><strong>STEP-UP AUTHENTICATION</strong> challenge. Payment held pending simulated OTP verification.</p>
-            </div>
-            <div className="bg-slate-800/40 p-3 rounded-lg border border-slate-700/50">
-              <span className="font-semibold text-rose-400 block mb-1">3. High Risk (&gt;70 / Critical Rules)</span>
-              <p>Immediate <strong>DECLINE</strong>. Generates an Alert and automatically opens an Investigation Case.</p>
-            </div>
-          </div>
-        </div>
-      </div>
+          </section>
+        </>
+      )}
     </div>
   );
 };

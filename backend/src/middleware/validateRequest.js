@@ -28,7 +28,8 @@ export const validateQuery = (schema) => {
       });
     }
 
-    req.query = result.data;
+    // Express 5 defines req.query as a read-only getter; attach parsed query separately
+    req.validatedQuery = result.data;
 
     next();
   };

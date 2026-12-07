@@ -1,18 +1,22 @@
 import prisma from "../../lib/prisma.js";
-import ApiError from "../../utils/ApiError.js";
 import { evaluateTransactionFraud } from "../fraud/fraud.service.js";
 
 /**
- * Screen an incoming transaction in real-time.
+ * Screen an incoming transaction independently of any banking system.
  * Computes historical account velocity, evaluates ML model / rule engine,
  * records the RiskAssessment, and generates Alerts & Cases if declined.
+ *
+ * Note: Screening decisions (APPROVE / STEP_UP / DECLINE) are kept strictly
+ * separate from external payment settlement outcomes and investigation states.
  */
 export const screenTransaction = async (data) => {
-  const transactionId = data.transactionId || `TXN${Date.now()}`;
-  const referenceNumber = data.referenceNumber || `REF${Date.now()}`;
+  const uniqueSuffix = `${Date.now()}${Math.floor(Math.random() * 1000).toString().padStart(3, "0")}`;
+  const transactionId = data.transactionId || `TXN${uniqueSuffix}`;
+  const referenceNumber = data.referenceNumber || `REF${uniqueSuffix}`;
   const amount = Number(data.amount);
   const senderAccount = String(data.senderAccountNumber).trim();
   const receiverAccount = String(data.receiverAccountNumber).trim();
+  const paymentOutcome = data.paymentOutcome || "UNKNOWN";
 
   // 1. Idempotency Check: Return existing screening if duplicate request
   const existingTx = await prisma.transaction.findFirst({
@@ -29,9 +33,11 @@ export const screenTransaction = async (data) => {
   });
 
   if (existingTx && existingTx.riskAssessment) {
-    let decision = "APPROVE";
-    if (existingTx.riskAssessment.prediction === "FRAUD") decision = "DECLINE";
-    else if (existingTx.riskAssessment.prediction === "SUSPICIOUS") decision = "STEP_UP";
+    let decision = existingTx.screeningDecision || "APPROVE";
+    if (!existingTx.screeningDecision) {
+      if (existingTx.riskAssessment.prediction === "FRAUD") decision = "DECLINE";
+      else if (existingTx.riskAssessment.prediction === "SUSPICIOUS") decision = "STEP_UP";
+    }
 
     let parsedDetails = {};
     try {
@@ -47,7 +53,9 @@ export const screenTransaction = async (data) => {
       transactionId: existingTx.transactionId,
       referenceNumber: existingTx.referenceNumber,
       status: existingTx.status,
+      screeningDecision: decision,
       decision,
+      paymentOutcome: existingTx.paymentOutcome,
       riskScore: existingTx.riskAssessment.riskScore,
       riskCategory: existingTx.riskAssessment.prediction,
       requiresAuth: decision === "STEP_UP",
@@ -92,7 +100,7 @@ export const screenTransaction = async (data) => {
     ? Number(Boolean(data.isNewBeneficiary))
     : priorTransfersToRecipient === 0 ? 1 : 0;
 
-  // 3. Assemble Feature Vector
+  // 3. Assemble Feature Vector (preserving existing ML feature schema)
   const currentHour = new Date().getHours();
   const features = {
     amount,
@@ -109,25 +117,25 @@ export const screenTransaction = async (data) => {
   // 4. Run Fraud Evaluation (ML Service with Safe Fallback)
   const evaluation = await evaluateTransactionFraud(features);
 
-  // 5. Determine Transaction Lifecycle State
-  let initialStatus = "PENDING";
-  if (evaluation.decision === "APPROVE") {
-    initialStatus = "COMPLETED";
-  } else if (evaluation.decision === "STEP_UP") {
-    initialStatus = "OTP_REQUIRED";
-  } else if (evaluation.decision === "DECLINE") {
-    initialStatus = "REJECTED";
+  // 5. Map Screening Decision to Monitoring Status (without assuming payment settlement)
+  const screeningDecision = evaluation.decision;
+  let monitoringStatus = "SCREENED";
+  if (screeningDecision === "STEP_UP") {
+    monitoringStatus = "UNDER_REVIEW";
+  } else if (screeningDecision === "DECLINE") {
+    monitoringStatus = "REJECTED";
   }
 
   // 6. Persist Transaction, RiskAssessment, Alert, and Case Atomically
   const outcome = await prisma.$transaction(async (tx) => {
-    // A. Upsert Transaction
     let transactionRecord;
     if (existingTx) {
       transactionRecord = await tx.transaction.update({
         where: { id: existingTx.id },
         data: {
-          status: initialStatus,
+          status: monitoringStatus,
+          screeningDecision,
+          paymentOutcome,
           city: data.city || "Mumbai",
           state: data.state || "Maharashtra",
           country: data.country || "India",
@@ -149,12 +157,13 @@ export const screenTransaction = async (data) => {
           city: data.city || "Mumbai",
           state: data.state || "Maharashtra",
           country: data.country || "India",
-          status: initialStatus,
+          status: monitoringStatus,
+          screeningDecision,
+          paymentOutcome,
         },
       });
     }
 
-    // B. Create RiskAssessment Record
     const explanationPayload = JSON.stringify({
       decision: evaluation.decision,
       indicators: evaluation.indicators || [],
@@ -175,12 +184,11 @@ export const screenTransaction = async (data) => {
       },
     });
 
-    // C. Trigger Alert & Investigation Case on DECLINE (High Risk)
+    // Trigger Alert & Investigation Case on DECLINE (High Risk)
     let alertRecord = null;
     let fraudCaseRecord = null;
 
-    if (evaluation.decision === "DECLINE") {
-      // Find default analyst or admin user for case assignment
+    if (screeningDecision === "DECLINE") {
       const assignee = await tx.user.findFirst({
         where: {
           isActive: true,
@@ -202,15 +210,15 @@ export const screenTransaction = async (data) => {
         },
       });
 
-      const caseNumber = `CASE-${Date.now().toString().slice(-6)}`;
+      const caseNumber = `CASE-${Date.now().toString().slice(-6)}-${Math.floor(Math.random() * 1000).toString().padStart(3, "0")}`;
       fraudCaseRecord = await tx.fraudCase.create({
         data: {
           caseNumber,
           alertId: alertRecord.id,
-          assignedToId: assignee.id,
+          assignedToId: assignee?.id || null,
           priority: severity === "CRITICAL" ? "URGENT" : "HIGH",
           status: "OPEN",
-          description: `Suspicious high-risk transaction ${transactionId} (Risk Score: ${evaluation.riskScore}/100): ${evaluation.explanation}`,
+          description: `Flagged high-risk transaction ${transactionId} (Risk Score: ${evaluation.riskScore}/100): ${evaluation.explanation}`,
         },
       });
     }
@@ -229,57 +237,17 @@ export const screenTransaction = async (data) => {
     transactionId: outcome.transaction.transactionId,
     referenceNumber: outcome.transaction.referenceNumber,
     status: outcome.transaction.status,
+    screeningDecision: outcome.transaction.screeningDecision,
     decision: evaluation.decision,
+    paymentOutcome: outcome.transaction.paymentOutcome,
     riskScore: evaluation.riskScore,
     riskCategory: evaluation.prediction,
     requiresAuth: evaluation.decision === "STEP_UP",
-    otpPrompt: evaluation.decision === "STEP_UP" ? "Enter simulated OTP sent to registered device (Simulated OTP: 123456)" : null,
     decisionReason: evaluation.explanation,
     indicators: evaluation.indicators || [],
     modelVersion: evaluation.modelVersion,
     alertId: outcome.alert?.id || null,
     caseNumber: outcome.fraudCase?.caseNumber || null,
     timestamp: outcome.transaction.createdAt,
-  };
-};
-
-/**
- * Handle Step-Up OTP Verification.
- * If OTP matches, authorizes payment and transitions state to COMPLETED.
- */
-export const verifyStepUpOtp = async (transactionId, otp) => {
-  const transaction = await prisma.transaction.findUnique({
-    where: { transactionId },
-    include: { riskAssessment: true },
-  });
-
-  if (!transaction) {
-    throw new ApiError(404, "Transaction not found");
-  }
-
-  if (transaction.status !== "OTP_REQUIRED") {
-    throw new ApiError(400, `Transaction cannot undergo OTP verification in current status: ${transaction.status}`);
-  }
-
-  // Simulated OTP check (standard accepted simulation OTP: 123456)
-  const isValidOtp = String(otp).trim() === "123456";
-
-  if (!isValidOtp) {
-    throw new ApiError(400, "Invalid OTP. Verification failed. Transaction remains unverified.");
-  }
-
-  // Update transaction to COMPLETED (or APPROVED)
-  const updated = await prisma.transaction.update({
-    where: { id: transaction.id },
-    data: { status: "COMPLETED" },
-    include: { riskAssessment: true },
-  });
-
-  return {
-    success: true,
-    authorized: true,
-    transactionId: updated.transactionId,
-    status: updated.status,
-    message: "Step-up OTP verified successfully. Transaction approved.",
   };
 };

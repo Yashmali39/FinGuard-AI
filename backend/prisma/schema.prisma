@@ -27,10 +27,24 @@ enum Department {
 
 enum TransactionStatus {
   PENDING
-  OTP_REQUIRED
+  SCREENED
   UNDER_REVIEW
   COMPLETED
   REJECTED
+}
+
+enum ScreeningDecision {
+  APPROVE
+  STEP_UP
+  DECLINE
+}
+
+enum PaymentOutcome {
+  UNKNOWN
+  PENDING
+  SETTLED
+  CANCELLED
+  DECLINED
 }
 
 enum TransactionType {
@@ -121,7 +135,9 @@ model Transaction {
   state   String
   country String
 
-  status TransactionStatus
+  status            TransactionStatus
+  screeningDecision ScreeningDecision?
+  paymentOutcome    PaymentOutcome     @default(UNKNOWN)
 
   riskAssessment RiskAssessment?
 
@@ -131,23 +147,12 @@ model Transaction {
   updatedAt DateTime @updatedAt
 
   @@index([status])
+  @@index([screeningDecision])
+  @@index([paymentOutcome])
   @@index([createdAt])
   @@index([senderAccountNumber])
   @@index([receiverAccountNumber])
   @@index([transactionType])
-}
-
-model BankAccount {
-  id            String   @id @default(cuid())
-  accountNumber String   @unique
-  accountHolder String
-  balance       Decimal  @default(100000.00)
-  currency      String   @default("INR")
-  phone         String?
-  email         String?
-  isActive      Boolean  @default(true)
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
 }
 
 model RiskAssessment {
@@ -202,8 +207,8 @@ model FraudCase {
   alertId String @unique
   alert   Alert  @relation(fields: [alertId], references: [id])
 
-  assignedToId String
-  assignedTo   User   @relation("AssignedFraudCases", fields: [assignedToId], references: [id])
+  assignedToId String?
+  assignedTo   User?   @relation("AssignedFraudCases", fields: [assignedToId], references: [id])
 
   priority Priority
 

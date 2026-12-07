@@ -49,6 +49,8 @@ const saveTransaction = async (transactionData) => {
             state: transactionData.state || "Maharashtra",
             country: transactionData.country || "India",
             status: transactionData.status || "PENDING",
+            screeningDecision: transactionData.screeningDecision || null,
+            paymentOutcome: transactionData.paymentOutcome || "UNKNOWN",
         },
     });
 
@@ -63,10 +65,15 @@ const getAllTransactions = async (query) => {
         order = "desc",
         search,
         status,
+        screeningDecision,
+        paymentOutcome,
+        riskCategory,
         transactionType,
         currency,
         minAmount,
         maxAmount,
+        startDate,
+        endDate,
     } = query;
 
     const skip = (Number(page) - 1) * Number(limit);
@@ -108,6 +115,20 @@ const getAllTransactions = async (query) => {
         where.status = status;
     }
 
+    if (screeningDecision) {
+        where.screeningDecision = screeningDecision;
+    }
+
+    if (paymentOutcome) {
+        where.paymentOutcome = paymentOutcome;
+    }
+
+    if (riskCategory) {
+        where.riskAssessment = {
+            prediction: riskCategory,
+        };
+    }
+
     if (transactionType) {
         where.transactionType = transactionType;
     }
@@ -125,6 +146,23 @@ const getAllTransactions = async (query) => {
 
         if (maxAmount) {
             where.amount.lte = Number(maxAmount);
+        }
+    }
+
+    if (startDate || endDate) {
+        where.createdAt = {};
+        if (startDate) {
+            const parsedStart = new Date(startDate);
+            if (!Number.isNaN(parsedStart.getTime())) {
+                where.createdAt.gte = parsedStart;
+            }
+        }
+        if (endDate) {
+            const parsedEnd = new Date(endDate);
+            if (!Number.isNaN(parsedEnd.getTime())) {
+                parsedEnd.setHours(23, 59, 59, 999);
+                where.createdAt.lte = parsedEnd;
+            }
         }
     }
 
@@ -316,6 +354,8 @@ const insertTransactions = async (transactions) => {
         state: transaction.state || "Maharashtra",
         country: transaction.country || "India",
         status: transaction.status || "PENDING",
+        screeningDecision: transaction.screeningDecision || null,
+        paymentOutcome: transaction.paymentOutcome || "UNKNOWN",
     }));
 
     const result = await prisma.transaction.createMany({

@@ -23,9 +23,8 @@ const makeRequest = async (path, options = {}) => {
   return { status: res.status, ok: res.ok, data };
 };
 
-describe("FinGuard AI & Dummy Banking System — Full Verification Suite", () => {
+describe("FinGuard AI — Phase 1 Decoupled Fraud Platform Verification Suite", () => {
   before(async () => {
-    // Start temporary HTTP server
     await new Promise((resolve) => {
       server = http.createServer(app);
       server.listen(0, "127.0.0.1", () => {
@@ -35,7 +34,6 @@ describe("FinGuard AI & Dummy Banking System — Full Verification Suite", () =>
       });
     });
 
-    // Login Admin using configured admin credentials
     const adminRes = await makeRequest("/api/v1/auth/login", {
       method: "POST",
       body: { email: env.DEFAULT_ADMIN_EMAIL, password: env.DEFAULT_ADMIN_PASSWORD },
@@ -43,7 +41,6 @@ describe("FinGuard AI & Dummy Banking System — Full Verification Suite", () =>
     assert.equal(adminRes.status, 200, "Admin login should succeed");
     adminToken = adminRes.data.data.token;
 
-    // Ensure analyst user has known test password
     const bcrypt = (await import("bcrypt")).default;
     const analystHash = await bcrypt.hash("Analyst@123", 10);
     await prisma.user.upsert({
@@ -60,12 +57,6 @@ describe("FinGuard AI & Dummy Banking System — Full Verification Suite", () =>
       },
     });
 
-    // Ensure simulated bank accounts have known balances for deterministic tests
-    await prisma.bankAccount.updateMany({
-      data: { balance: 100000.00 },
-    });
-
-    // Login Analyst
     const analystRes = await makeRequest("/api/v1/auth/login", {
       method: "POST",
       body: { email: "rahul@finguard.ai", password: "Analyst@123" },
@@ -79,40 +70,79 @@ describe("FinGuard AI & Dummy Banking System — Full Verification Suite", () =>
     await prisma.$disconnect();
   });
 
-  // Scenario 15: Password hash protection
-  it("Scenario 15: Sensitive Data Exposure check — password hash is never returned in /profile or user endpoints", async () => {
+  it("1. Backend starts independently without banking module and serves /health", async () => {
+    const res = await makeRequest("/health");
+    assert.equal(res.status, 200);
+    assert.equal(res.data.status, "healthy");
+    assert.equal(prisma.bankAccount, undefined, "BankAccount Prisma delegate must not exist");
+  });
+
+  it("2. Removed banking and OTP endpoints return 404", async () => {
+    const accountsRes = await makeRequest("/api/v1/bank/accounts");
+    assert.equal(accountsRes.status, 404);
+
+    const transferRes = await makeRequest("/api/v1/bank/transfer", {
+      method: "POST",
+      body: { senderAccountNumber: "EXT-1", receiverAccountNumber: "EXT-2", amount: 100 },
+    });
+    assert.equal(transferRes.status, 404);
+
+    const verifyOtpRes = await makeRequest("/api/v1/screening/verify-otp", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${analystToken}` },
+      body: { transactionId: "TXN1", otp: "123456" },
+    });
+    assert.equal(verifyOtpRes.status, 404);
+  });
+
+  it("3. Authentication & Profile sanitization — password hash is never returned", async () => {
     const res = await makeRequest("/api/v1/auth/profile", {
       headers: { Authorization: `Bearer ${adminToken}` },
     });
     assert.equal(res.status, 200);
-    assert.equal(res.data.user.email, "admin@finguard.ai");
-    assert.equal(res.data.user.password, undefined, "Password hash must NEVER be present in profile response");
+    assert.equal(res.data.user.email, env.DEFAULT_ADMIN_EMAIL);
+    assert.equal(res.data.user.password, undefined, "Password hash must NEVER be present");
   });
 
-  // Scenario 14: Unauthorized access blocked
-  it("Scenario 14: Protected endpoints reject requests without token or with invalid token", async () => {
-    const unauthRes = await makeRequest("/api/v1/cases");
-    assert.equal(unauthRes.status, 401);
+  it("4. Protected endpoints & screening reject unauthorized / unauthenticated requests", async () => {
+    const unauthCases = await makeRequest("/api/v1/cases");
+    assert.equal(unauthCases.status, 401);
+
+    const unauthScreening = await makeRequest("/api/v1/screening/evaluate", {
+      method: "POST",
+      body: { senderAccountNumber: "EXT-1", receiverAccountNumber: "EXT-2", amount: 500 },
+    });
+    assert.equal(unauthScreening.status, 401);
 
     const invalidRes = await makeRequest("/api/v1/cases", {
       headers: { Authorization: "Bearer bad.token.here" },
     });
     assert.equal(invalidRes.status, 401);
     assert.equal(invalidRes.data.message, "Invalid access token");
+
+    const forbiddenUserCreate = await makeRequest("/api/v1/users", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${analystToken}` },
+      body: {
+        name: "Unauthorized Create",
+        email: "unauth_create@finguard.ai",
+        password: "Password@123",
+        role: "ANALYST",
+        department: "COMPLIANCE",
+      },
+    });
+    assert.equal(forbiddenUserCreate.status, 403);
   });
 
-  // Scenario 10: ML Fallback Engine
-  it("Scenario 10: Safe Fallback Policy — rule engine scores safely and never blindly approves", async () => {
-    // High-risk inputs
-    const highRiskFeatures = {
+  it("5. Fallback rule engine scores high-risk features safely", async () => {
+    const scored = scoreWithFallbackRules({
       amount: 600000,
       velocityLastHour: 6,
       hour: 3,
       isNewBeneficiary: 1,
       isForeignIp: 1,
       locationMismatch: 1,
-    };
-    const scored = scoreWithFallbackRules(highRiskFeatures);
+    });
     assert.equal(scored.decision, "DECLINE");
     assert.equal(scored.prediction, "FRAUD");
     assert.equal(scored.isFallback, true);
@@ -120,153 +150,132 @@ describe("FinGuard AI & Dummy Banking System — Full Verification Suite", () =>
     assert.ok(scored.indicators.length > 0);
   });
 
-  // Scenario 1, 2, 3: Valid low-risk transaction approved & balance updated
-  it("Scenario 1, 2, 3: Valid low-risk payment is APPROVED, debits sender, and credits receiver", async () => {
-    const senderAcc = "ACC100103"; // Rohan Verma has fresh velocity
-    const receiverAcc = "ACC100101"; // Aarav
-
-    const senderBefore = await prisma.bankAccount.findUnique({ where: { accountNumber: senderAcc } });
-    const receiverBefore = await prisma.bankAccount.findUnique({ where: { accountNumber: receiverAcc } });
-
-    const transferAmount = 1500;
-
-    const res = await makeRequest("/api/v1/bank/transfer", {
+  it("6. Screening APPROVE does NOT automatically mark payment as settled", async () => {
+    const unique = Date.now();
+    const res = await makeRequest("/api/v1/screening/evaluate", {
       method: "POST",
+      headers: { Authorization: `Bearer ${analystToken}` },
       body: {
-        senderAccountNumber: senderAcc,
-        receiverAccountNumber: receiverAcc,
-        amount: transferAmount,
+        transactionId: `TXN_APP_${unique}`,
+        referenceNumber: `REF_APP_${unique}`,
+        senderAccountNumber: `EXT-SENDER-${unique}`,
+        receiverAccountNumber: `EXT-RECV-${unique}`,
+        amount: 1250,
         transactionType: "UPI",
-        hour: 14, // Regular daytime business hours
+        hour: 14,
         isNewBeneficiary: 0,
       },
     });
 
     assert.equal(res.status, 200);
     assert.equal(res.data.data.decision, "APPROVE");
-    assert.equal(res.data.data.status, "COMPLETED");
+    assert.equal(res.data.data.screeningDecision, "APPROVE");
+    assert.equal(res.data.data.status, "SCREENED");
+    assert.equal(res.data.data.paymentOutcome, "UNKNOWN");
+    assert.equal(res.data.data.requiresAuth, false);
+    assert.equal(res.data.data.otpPrompt, undefined);
 
-    // Verify database balances updated atomically
-    const senderAfter = await prisma.bankAccount.findUnique({ where: { accountNumber: senderAcc } });
-    const receiverAfter = await prisma.bankAccount.findUnique({ where: { accountNumber: receiverAcc } });
-
-    assert.equal(Number(senderAfter.balance), Number(senderBefore.balance) - transferAmount);
-    assert.equal(Number(receiverAfter.balance), Number(receiverBefore.balance) + transferAmount);
+    const saved = await prisma.transaction.findUnique({
+      where: { transactionId: `TXN_APP_${unique}` },
+      include: { riskAssessment: true },
+    });
+    assert.ok(saved);
+    assert.equal(saved.status, "SCREENED");
+    assert.equal(saved.screeningDecision, "APPROVE");
+    assert.equal(saved.paymentOutcome, "UNKNOWN");
+    assert.equal(saved.riskAssessment.prediction, "SAFE");
   });
 
-  // Scenario 4, 5, 11, 12: High-risk transaction declined, balances untouched, alert & case opened
-  it("Scenario 4, 5, 11, 12: High-risk payment is DECLINED, balance untouched, Alert and FraudCase opened", async () => {
-    const senderAcc = "ACC100101"; // Aarav has ~98,500 INR
-    const muleAcc = "ACC999999";
-
-    const senderBefore = await prisma.bankAccount.findUnique({ where: { accountNumber: senderAcc } });
-    const muleBefore = await prisma.bankAccount.findUnique({ where: { accountNumber: muleAcc } });
-
-    const res = await makeRequest("/api/v1/bank/transfer", {
+  it("7. Screening STEP_UP preserves decision without generating or verifying a banking OTP", async () => {
+    const unique = Date.now();
+    const res = await makeRequest("/api/v1/screening/evaluate", {
       method: "POST",
+      headers: { Authorization: `Bearer ${analystToken}` },
       body: {
-        senderAccountNumber: senderAcc,
-        receiverAccountNumber: muleAcc,
-        amount: 80000, // Within balance (80,000 <= 98,500), but high-risk triggers DECLINE
+        transactionId: `TXN_STEP_${unique}`,
+        referenceNumber: `REF_STEP_${unique}`,
+        senderAccountNumber: `EXT-STEP-S-${unique}`,
+        receiverAccountNumber: `EXT-STEP-R-${unique}`,
+        amount: 50000,
+        transactionType: "IMPS",
+        deviceType: "Desktop",
+        isNewBeneficiary: 1,
+        locationMismatch: 1,
+        hour: 2,
+      },
+    });
+
+    assert.equal(res.status, 200);
+    assert.equal(res.data.data.decision, "STEP_UP");
+    assert.equal(res.data.data.screeningDecision, "STEP_UP");
+    assert.equal(res.data.data.requiresAuth, true);
+    assert.equal(res.data.data.otpPrompt, undefined, "FinGuard must never return an OTP prompt");
+    assert.equal(res.data.data.status, "UNDER_REVIEW");
+    assert.equal(res.data.data.paymentOutcome, "UNKNOWN");
+
+    const saved = await prisma.transaction.findUnique({
+      where: { transactionId: `TXN_STEP_${unique}` },
+    });
+    assert.equal(saved.status, "UNDER_REVIEW");
+    assert.equal(saved.screeningDecision, "STEP_UP");
+  });
+
+  it("8. Screening DECLINE persists RiskAssessment and opens Alert & FraudCase", async () => {
+    const unique = Date.now();
+    const res = await makeRequest("/api/v1/screening/evaluate", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${analystToken}` },
+      body: {
+        transactionId: `TXN_DEC_${unique}`,
+        referenceNumber: `REF_DEC_${unique}`,
+        senderAccountNumber: `EXT-DEC-S-${unique}`,
+        receiverAccountNumber: `EXT-MULE-${unique}`,
+        amount: 600000,
         transactionType: "RTGS",
         isForeignIp: 1,
         isNewBeneficiary: 1,
+        locationMismatch: 1,
       },
     });
 
-    assert.equal(res.status, 403);
+    assert.equal(res.status, 200);
     assert.equal(res.data.data.decision, "DECLINE");
+    assert.equal(res.data.data.screeningDecision, "DECLINE");
     assert.equal(res.data.data.status, "REJECTED");
+    assert.ok(res.data.data.alertId, "Alert ID should be returned");
+    assert.ok(res.data.data.caseNumber, "Case number should be returned");
 
-    // Verify bank balance NOT debited
-    const senderAfter = await prisma.bankAccount.findUnique({ where: { accountNumber: senderAcc } });
-    const muleAfter = await prisma.bankAccount.findUnique({ where: { accountNumber: muleAcc } });
-    assert.equal(Number(senderAfter.balance), Number(senderBefore.balance));
-    assert.equal(Number(muleAfter.balance), Number(muleBefore.balance));
-
-    // Verify Alert was created
-    const txId = res.data.data.transactionId;
     const alert = await prisma.alert.findFirst({
-      where: { transaction: { transactionId: txId } },
+      where: { transaction: { transactionId: `TXN_DEC_${unique}` } },
       include: { fraudCase: true },
     });
-    assert.ok(alert, "Fraud Alert must be created for declined transaction");
+    assert.ok(alert);
     assert.equal(alert.status, "OPEN");
-
-    // Verify FraudCase was created
-    assert.ok(alert.fraudCase, "Fraud Case must be created and linked to Alert");
+    assert.ok(alert.fraudCase);
     assert.equal(alert.fraudCase.status, "OPEN");
   });
 
-  // Scenario 6, 7, 8: Step-up authentication flow
-  it("Scenario 6, 7, 8: Suspicious transaction requires Step-Up OTP, invalid OTP fails, valid OTP completes payment", async () => {
-    const senderAcc = "ACC100102"; // Priya has 101,500 INR
-    const receiverAcc = "ACC100103";
-    const transferAmount = 25000;
-
-    const senderBefore = await prisma.bankAccount.findUnique({ where: { accountNumber: senderAcc } });
-
-    // Step 1: Initiate transfer requiring step-up
-    const initiateRes = await makeRequest("/api/v1/bank/transfer", {
-      method: "POST",
-      body: {
-        senderAccountNumber: senderAcc,
-        receiverAccountNumber: receiverAcc,
-        amount: transferAmount,
-        transactionType: "IMPS",
-        isNewBeneficiary: 1,
-        hour: 2, // Midnight hour with new beneficiary triggers STEP_UP
-      },
-    });
-
-    assert.equal(initiateRes.status, 200);
-    assert.equal(initiateRes.data.data.decision, "STEP_UP");
-    assert.equal(initiateRes.data.data.status, "OTP_REQUIRED");
-    const txId = initiateRes.data.data.transactionId;
-
-    // Verify sender balance NOT yet debited
-    const senderMid = await prisma.bankAccount.findUnique({ where: { accountNumber: senderAcc } });
-    assert.equal(Number(senderMid.balance), Number(senderBefore.balance));
-
-    // Step 2: Try invalid OTP
-    const invalidOtpRes = await makeRequest("/api/v1/bank/transfer/confirm-otp", {
-      method: "POST",
-      body: { transactionId: txId, otp: "999999" },
-    });
-    assert.equal(invalidOtpRes.status, 400);
-
-    // Step 3: Provide valid simulated OTP (123456)
-    const validOtpRes = await makeRequest("/api/v1/bank/transfer/confirm-otp", {
-      method: "POST",
-      body: { transactionId: txId, otp: "123456" },
-    });
-    assert.equal(validOtpRes.status, 200);
-    assert.equal(validOtpRes.data.data.status, "COMPLETED");
-
-    // Verify sender balance now debited
-    const senderAfter = await prisma.bankAccount.findUnique({ where: { accountNumber: senderAcc } });
-    assert.equal(Number(senderAfter.balance), Number(senderBefore.balance) - transferAmount);
-  });
-
-  // Scenario 9: Idempotency check
-  it("Scenario 9: Screening idempotency prevents duplicate evaluation and duplicate records", async () => {
+  it("9. Screening idempotency prevents duplicate evaluation and duplicate records", async () => {
+    const unique = Date.now();
     const payload = {
-      transactionId: `IDEMP_TXN_${Date.now()}`,
-      referenceNumber: `IDEMP_REF_${Date.now()}`,
-      senderAccountNumber: "ACC100101",
-      receiverAccountNumber: "ACC100102",
+      transactionId: `IDEMP_TXN_${unique}`,
+      referenceNumber: `IDEMP_REF_${unique}`,
+      senderAccountNumber: "EXT-IDEMP-1",
+      receiverAccountNumber: "EXT-IDEMP-2",
       amount: 1200,
       transactionType: "UPI",
     };
 
     const first = await makeRequest("/api/v1/screening/evaluate", {
       method: "POST",
+      headers: { Authorization: `Bearer ${analystToken}` },
       body: payload,
     });
     assert.equal(first.status, 200);
 
     const second = await makeRequest("/api/v1/screening/evaluate", {
       method: "POST",
+      headers: { Authorization: `Bearer ${analystToken}` },
       body: payload,
     });
     assert.equal(second.status, 200);
@@ -274,23 +283,21 @@ describe("FinGuard AI & Dummy Banking System — Full Verification Suite", () =>
     assert.equal(second.data.data.transactionId, payload.transactionId);
   });
 
-  // Scenario 13: Case Notes & Resolution
-  it("Scenario 13: Analyst can add investigation notes and update case resolution", async () => {
+  it("10. Investigation case notes, case updates, and alert updates remain functional", async () => {
     const openCase = await prisma.fraudCase.findFirst({
       where: { status: "OPEN" },
+      include: { alert: true },
     });
-    assert.ok(openCase, "At least one open case should exist from prior tests");
+    assert.ok(openCase, "At least one open case should exist");
 
-    // Add Note
     const noteRes = await makeRequest(`/api/v1/cases/${openCase.id}/notes`, {
       method: "POST",
       headers: { Authorization: `Bearer ${analystToken}` },
-      body: { content: "Contacted customer; transaction confirmed unauthorized." },
+      body: { content: "Verified with external institution; confirmed unauthorized." },
     });
     assert.equal(noteRes.status, 201);
-    assert.equal(noteRes.data.data.content, "Contacted customer; transaction confirmed unauthorized.");
+    assert.equal(noteRes.data.data.content, "Verified with external institution; confirmed unauthorized.");
 
-    // Update Status to CONFIRMED_FRAUD
     const updateRes = await makeRequest(`/api/v1/cases/${openCase.id}`, {
       method: "PATCH",
       headers: { Authorization: `Bearer ${analystToken}` },
@@ -298,10 +305,24 @@ describe("FinGuard AI & Dummy Banking System — Full Verification Suite", () =>
     });
     assert.equal(updateRes.status, 200);
     assert.equal(updateRes.data.data.status, "CONFIRMED_FRAUD");
+
+    const alertUpdateRes = await makeRequest(`/api/v1/alerts/${openCase.alertId}`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${analystToken}` },
+      body: { status: "RESOLVED" },
+    });
+    assert.equal(alertUpdateRes.status, 200);
+    assert.equal(alertUpdateRes.data.data.status, "RESOLVED");
   });
 
-  // Scenario 16: Safe query params & sort whitelist
-  it("Scenario 16: Unsafe query parameters return validation error instead of 500 crash", async () => {
+  it("11. Query parameter validation allows valid queries and rejects unsafe sort columns", async () => {
+    const validRes = await makeRequest("/api/v1/transactions?page=1&limit=10", {
+      headers: { Authorization: `Bearer ${analystToken}` },
+    });
+    assert.equal(validRes.status, 200);
+    assert.equal(validRes.data.success, true);
+    assert.ok(Array.isArray(validRes.data.data));
+
     const res = await makeRequest("/api/v1/transactions?sortBy=maliciousColumn", {
       headers: { Authorization: `Bearer ${analystToken}` },
     });
@@ -310,13 +331,40 @@ describe("FinGuard AI & Dummy Banking System — Full Verification Suite", () =>
     assert.equal(res.data.message, "Invalid query parameters");
   });
 
-  // Scenario 18: Dashboard metrics reflect actual data
-  it("Scenario 18: Dashboard summary reflects live transaction and case counts", async () => {
-    const res = await makeRequest("/api/v1/dashboard/summary", {
-      headers: { Authorization: `Bearer ${analystToken}` },
+  it("12. Dashboard and Reports APIs remain functional", async () => {
+    const [summaryRes, distRes, trendsRes, repSummaryRes, repTypeRes, repAnalystRes] = await Promise.all([
+      makeRequest("/api/v1/dashboard/summary", { headers: { Authorization: `Bearer ${analystToken}` } }),
+      makeRequest("/api/v1/dashboard/risk-distribution", { headers: { Authorization: `Bearer ${analystToken}` } }),
+      makeRequest("/api/v1/dashboard/fraud-trends", { headers: { Authorization: `Bearer ${analystToken}` } }),
+      makeRequest("/api/v1/reports/summary", { headers: { Authorization: `Bearer ${analystToken}` } }),
+      makeRequest("/api/v1/reports/fraud-by-type", { headers: { Authorization: `Bearer ${analystToken}` } }),
+      makeRequest("/api/v1/reports/analyst-workload", { headers: { Authorization: `Bearer ${analystToken}` } }),
+    ]);
+
+    assert.equal(summaryRes.status, 200);
+    assert.ok(summaryRes.data.data.totalTransactions > 0);
+    assert.ok(summaryRes.data.data.totalVolume > 0);
+    assert.equal(distRes.status, 200);
+    assert.equal(trendsRes.status, 200);
+    assert.equal(repSummaryRes.status, 200);
+    assert.equal(repTypeRes.status, 200);
+    assert.equal(repAnalystRes.status, 200);
+  });
+
+  it("13. ML evaluation bridge returns valid risk decision structure", async () => {
+    const result = await evaluateTransactionFraud({
+      amount: 1500,
+      transactionType: "UPI",
+      hour: 13,
+      velocityLastHour: 0,
+      amountSumLastHour: 0,
+      isNewBeneficiary: 0,
+      deviceType: "Mobile",
+      isForeignIp: 0,
+      locationMismatch: 0,
     });
-    assert.equal(res.status, 200);
-    assert.ok(res.data.data.totalTransactions > 0);
-    assert.ok(res.data.data.fraudTransactions >= 1);
+    assert.equal(result.success, true);
+    assert.ok(["APPROVE", "STEP_UP", "DECLINE"].includes(result.decision));
+    assert.ok(typeof result.riskScore === "number");
   });
 });
