@@ -35,7 +35,7 @@ export const createTransactionSchema = z.object({
     .default("INR"),
 
   transactionType: z.enum(
-    ["UPI", "IMPS", "NEFT", "RTGS", "CARD",],
+    ["UPI", "IMPS", "NEFT", "RTGS", "CARD"],
     {
       errorMap: () => ({
         message: "Invalid transaction type",
@@ -49,12 +49,54 @@ export const createTransactionSchema = z.object({
     .min(1, "Device ID is required"),
 
   deviceType: z
-  .string()
-  .trim()
-  .min(1, "Device type is required"),
+    .string()
+    .trim()
+    .min(1, "Device type is required"),
 
   ipAddress: z
-  .string()
-  .trim()
-  .min(1, "IP address is required"),
+    .string()
+    .trim()
+    .min(1, "IP address is required"),
+
+  city: z
+    .string()
+    .trim()
+    .optional()
+    .default("Mumbai"),
+
+  state: z
+    .string()
+    .trim()
+    .optional()
+    .default("Maharashtra"),
+
+  country: z
+    .string()
+    .trim()
+    .optional()
+    .default("India"),
+
+  status: z
+    .enum(["PENDING", "OTP_REQUIRED", "UNDER_REVIEW", "COMPLETED", "REJECTED"])
+    .optional()
+    .default("PENDING"),
+});
+
+export const transactionQuerySchema = z.object({
+  page: z.coerce.number().int().positive().default(1),
+  limit: z.coerce.number().int().positive().max(100).default(10),
+  sortBy: z
+    .enum(["createdAt", "amount", "transactionType", "status", "transactionId"])
+    .default("createdAt"),
+  order: z.enum(["asc", "desc"]).default("desc"),
+  search: z.string().trim().optional(),
+  status: z
+    .enum(["PENDING", "OTP_REQUIRED", "UNDER_REVIEW", "COMPLETED", "REJECTED"])
+    .optional(),
+  transactionType: z
+    .enum(["UPI", "IMPS", "NEFT", "RTGS", "CARD"])
+    .optional(),
+  currency: z.string().trim().optional(),
+  minAmount: z.coerce.number().positive().optional(),
+  maxAmount: z.coerce.number().positive().optional(),
 });

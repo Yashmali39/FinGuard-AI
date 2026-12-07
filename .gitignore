@@ -1,17 +1,28 @@
 # macOS
+**/.DS_Store
 .DS_Store
 
 # Node.js
 **/node_modules/
 
+# Python & ML data
+ml/.venv/
+**/__pycache__/
+*.pyc
+ml/data/raw/
+*.csv.gz
+
 # Environment files
 **/.env
+.env
 
 # Build output
 **/dist
+build/
 
-# Logs
+# Logs & Coverage
 **/*.log
+coverage/
 
 # IDE
 .vscode/

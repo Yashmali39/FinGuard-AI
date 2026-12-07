@@ -3,22 +3,19 @@ import ApiError from "../../utils/ApiError.js";
 
 
 const dashboardSummary = async () => {
-
     const [
         totalTransactions,
         fraudTransactions,
         pendingCases,
-        resolvedCases
+        resolvedCases,
+        openAlerts
     ] = await Promise.all([
-
         prisma.transaction.count(),
-
         prisma.riskAssessment.count({
             where: {
                 prediction: "FRAUD"
             }
         }),
-
         prisma.fraudCase.count({
             where: {
                 status: {
@@ -26,13 +23,16 @@ const dashboardSummary = async () => {
                 }
             }
         }),
-
         prisma.fraudCase.count({
             where: {
                 status: "CLOSED"
             }
+        }),
+        prisma.alert.count({
+            where: {
+                status: "OPEN"
+            }
         })
-
     ]);
 
     const fraudRate =
@@ -47,24 +47,25 @@ const dashboardSummary = async () => {
         fraudTransactions,
         pendingCases,
         resolvedCases,
+        openAlerts,
         fraudRate,
     };
 };
 
 const fraudTrends = async () => {
-    const trends = await prisma.$queryRaw`
+    const rawTrends = await prisma.$queryRaw`
         SELECT
-            DATE(t."createdAt") AS date,
+            TO_CHAR(DATE(t."createdAt"), 'YYYY-MM-DD') AS date,
             COUNT(*)::int AS "fraudCount"
         FROM "Transaction" t
         INNER JOIN "RiskAssessment" r
             ON t.id = r."transactionId"
         WHERE r.prediction = 'FRAUD'
         GROUP BY DATE(t."createdAt")
-        ORDER BY date ASC;
+        ORDER BY DATE(t."createdAt") ASC;
     `;
 
-    return trends;
+    return rawTrends;
 };
 
 const riskDistribution = async () => {

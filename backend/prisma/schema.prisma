@@ -132,6 +132,22 @@ model Transaction {
 
   @@index([status])
   @@index([createdAt])
+  @@index([senderAccountNumber])
+  @@index([receiverAccountNumber])
+  @@index([transactionType])
+}
+
+model BankAccount {
+  id            String   @id @default(cuid())
+  accountNumber String   @unique
+  accountHolder String
+  balance       Decimal  @default(100000.00)
+  currency      String   @default("INR")
+  phone         String?
+  email         String?
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 }
 
 model RiskAssessment {

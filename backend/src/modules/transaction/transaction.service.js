@@ -1,3 +1,14 @@
+/*
+Question:
+What is the most complicated code you have written independently
+without AI or anyone else's assistance?
+
+Implementation:
+Bulk transaction ingestion, validation, duplicate detection,
+and database insertion for FinGuard AI.
+*/
+
+
 import prisma from "../../lib/prisma.js";
 import ApiError from "../../utils/ApiError.js";
 import { createTransactionSchema } from "./transaction.validation.js";
@@ -29,15 +40,15 @@ const saveTransaction = async (transactionData) => {
             senderAccountNumber: transactionData.senderAccountNumber,
             receiverAccountNumber: transactionData.receiverAccountNumber,
             amount: transactionData.amount,
-            currency: transactionData.currency,
+            currency: transactionData.currency || "INR",
             transactionType: transactionData.transactionType,
             deviceId: transactionData.deviceId,
             deviceType: transactionData.deviceType,
             ipAddress: transactionData.ipAddress,
-            city: "Unknown",
-            state: "Unknown",
-            country: "Unknown",
-            status: "PENDING",
+            city: transactionData.city || "Mumbai",
+            state: transactionData.state || "Maharashtra",
+            country: transactionData.country || "India",
+            status: transactionData.status || "PENDING",
         },
     });
 
@@ -117,10 +128,17 @@ const getAllTransactions = async (query) => {
         }
     }
 
+    const allowedSortFields = ["createdAt", "amount", "transactionType", "status", "transactionId"];
+    const safeSortBy = allowedSortFields.includes(sortBy) ? sortBy : "createdAt";
+    const safeOrder = order === "asc" ? "asc" : "desc";
+
     const transactions = await prisma.transaction.findMany({
         where,
+        include: {
+            riskAssessment: true,
+        },
         orderBy: {
-            [sortBy]: order,
+            [safeSortBy]: safeOrder,
         },
         skip,
         take: Number(limit),
@@ -145,6 +163,22 @@ const getTransactionById = async (id) => {
     const transaction = await prisma.transaction.findUnique({
         where: {
             id,
+        },
+        include: {
+            riskAssessment: true,
+            alerts: {
+                include: {
+                    fraudCase: true,
+                    assignedTo: {
+                        select: {
+                            id: true,
+                            name: true,
+                            email: true,
+                            role: true,
+                        },
+                    },
+                },
+            },
         },
     });
 
@@ -277,12 +311,11 @@ const insertTransactions = async (transactions) => {
 
     const transactionsToInsert = transactions.map((transaction) => ({
         ...transaction,
-
-        city: "Unknown",
-        state: "Unknown",
-        country: "Unknown",
-
-        status: "PENDING",
+        currency: transaction.currency || "INR",
+        city: transaction.city || "Mumbai",
+        state: transaction.state || "Maharashtra",
+        country: transaction.country || "India",
+        status: transaction.status || "PENDING",
     }));
 
     const result = await prisma.transaction.createMany({

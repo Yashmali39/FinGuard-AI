@@ -1,0 +1,41 @@
+{
+    "version": "banking_fraud_v1.0",
+    "modelType": "RandomForestClassifier",
+    "target": "isFraud",
+    "numericFeatures": [
+        "amount",
+        "hour",
+        "velocityLastHour",
+        "amountSumLastHour",
+        "isNewBeneficiary",
+        "isForeignIp",
+        "locationMismatch"
+    ],
+    "categoricalFeatures": [
+        "transactionType",
+        "deviceType"
+    ],
+    "allFeatures": [
+        "amount",
+        "transactionType",
+        "hour",
+        "velocityLastHour",
+        "amountSumLastHour",
+        "isNewBeneficiary",
+        "deviceType",
+        "isForeignIp",
+        "locationMismatch"
+    ],
+    "thresholds": {
+        "lowRiskMax": 30,
+        "intermediateRiskMax": 70,
+        "highRiskMin": 71
+    },
+    "decisions": {
+        "low": "APPROVE",
+        "medium": "STEP_UP",
+        "high": "DECLINE"
+    },
+    "trainedSamples": 30000,
+    "testRocAuc": 0.9702
+}

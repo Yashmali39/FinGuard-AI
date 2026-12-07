@@ -1,5 +1,4 @@
-import { PrismaClient } from "@prisma/client";
-
-const prisma = new PrismaClient();
+// Re-export singleton Prisma client from lib to avoid duplicate connection pools
+import prisma from "../lib/prisma.js";
 
 export default prisma;
