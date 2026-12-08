@@ -75,6 +75,8 @@ export const Transactions = () => {
           setPagination(res.data.pagination || { page: 1, totalPages: 1, total: 0 });
         }
       } catch (err) {
+        setTransactions([]);
+        setPagination({ page: 1, totalPages: 1, total: 0 });
         setError(
           err.response?.data?.message || "Failed to load monitored transactions."
         );
@@ -458,46 +460,46 @@ export const Transactions = () => {
         </div>
       </FilterBar>
 
-      {error && (
+      {error ? (
         <ErrorState
           title="Could not load transactions"
           message={error}
           onRetry={() => fetchTransactions(pagination.page)}
         />
+      ) : (
+        <DataTable
+          columns={columns}
+          rows={transactions}
+          loading={loading}
+          emptyState={
+            <EmptyState
+              icon={TransactionsIcon}
+              title="No matching transactions"
+              description="Adjust your search query or filters to inspect other monitored transactions."
+              action={
+                hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={handleResetFilters}
+                    className="px-3 py-1.5 bg-white border border-[#E7E2DE] rounded-lg text-xs font-medium text-[#1F1B19] hover:bg-[#FAF8F6]"
+                  >
+                    Clear filters
+                  </button>
+                )
+              }
+            />
+          }
+          footer={
+            <Pagination
+              page={pagination.page}
+              totalPages={pagination.totalPages}
+              total={pagination.total}
+              itemCount={transactions.length}
+              onPageChange={(nextPage) => fetchTransactions(nextPage)}
+            />
+          }
+        />
       )}
-
-      <DataTable
-        columns={columns}
-        rows={transactions}
-        loading={loading}
-        emptyState={
-          <EmptyState
-            icon={TransactionsIcon}
-            title="No matching transactions"
-            description="Adjust your search query or filters to inspect other monitored transactions."
-            action={
-              hasActiveFilters && (
-                <button
-                  type="button"
-                  onClick={handleResetFilters}
-                  className="px-3 py-1.5 bg-white border border-[#E7E2DE] rounded-lg text-xs font-medium text-[#1F1B19] hover:bg-[#FAF8F6]"
-                >
-                  Clear filters
-                </button>
-              )
-            }
-          />
-        }
-        footer={
-          <Pagination
-            page={pagination.page}
-            totalPages={pagination.totalPages}
-            total={pagination.total}
-            itemCount={transactions.length}
-            onPageChange={(nextPage) => fetchTransactions(nextPage)}
-          />
-        }
-      />
 
       {/* Transaction Detail Modal */}
       {selectedTx && (
@@ -658,7 +660,10 @@ export const Transactions = () => {
                     <span>
                       Confidence:{" "}
                       <strong className="text-[#1F1B19] tabular-nums">
-                        {(selectedTx.riskAssessment.confidence * 100).toFixed(1)}%
+                        {selectedTx.riskAssessment.confidence !== null &&
+                        selectedTx.riskAssessment.confidence !== undefined
+                          ? `${(selectedTx.riskAssessment.confidence * 100).toFixed(1)}%`
+                          : "Unavailable (Deterministic rules)"}
                       </strong>
                     </span>
                     <span>

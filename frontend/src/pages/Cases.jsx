@@ -76,6 +76,8 @@ export const Cases = () => {
         }
       }
     } catch (err) {
+      setCases([]);
+      setSelectedCase(null);
       setError(
         err.response?.data?.message || "Failed to load investigation cases."
       );
@@ -206,18 +208,16 @@ export const Cases = () => {
           </div>
 
           <span className="text-xs text-[#78716C] tabular-nums">
-            <strong className="text-[#1F1B19]">{cases.length}</strong> cases in queue
+            {error ? (
+              <span className="text-[#B91C1C] font-medium">Case queue unavailable</span>
+            ) : (
+              <>
+                <strong className="text-[#1F1B19]">{cases.length}</strong> cases in queue
+              </>
+            )}
           </span>
         </div>
       </FilterBar>
-
-      {error && (
-        <ErrorState
-          title="Could not load investigation cases"
-          message={error}
-          onRetry={fetchCases}
-        />
-      )}
 
       {actionError && (
         <ErrorState title="Case action failed" message={actionError} />
@@ -225,6 +225,12 @@ export const Cases = () => {
 
       {loading ? (
         <LoadingSkeleton rows={3} />
+      ) : error ? (
+        <ErrorState
+          title="Could not load investigation cases"
+          message={error}
+          onRetry={fetchCases}
+        />
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left Queue */}

@@ -15,10 +15,29 @@ import { StatusBadge } from "../components/ui/StatusBadge";
 import { LoadingSkeleton } from "../components/ui/LoadingSkeleton";
 import { ErrorState } from "../components/ui/ErrorState";
 import { EmptyState } from "../components/ui/EmptyState";
-import { DownloadIcon, RefreshIcon, ReportsIcon, UsersIcon } from "../components/ui/Icons";
+import { DownloadIcon, RefreshIcon, ReportsIcon, UsersIcon, CalendarIcon } from "../components/ui/Icons";
 import { formatCurrency } from "../utils/formatters";
 
+const DATE_RANGES = [
+  { id: "all", label: "All Time" },
+  { id: "7d", label: "Last 7 Days" },
+  { id: "30d", label: "Last 30 Days" },
+];
+
+const getDateParams = (rangeId) => {
+  if (rangeId === "all") return {};
+  const end = new Date();
+  const start = new Date();
+  if (rangeId === "7d") start.setDate(end.getDate() - 7);
+  if (rangeId === "30d") start.setDate(end.getDate() - 30);
+  return {
+    startDate: start.toISOString().split("T")[0],
+    endDate: end.toISOString().split("T")[0],
+  };
+};
+
 export const Reports = () => {
+  const [dateRange, setDateRange] = useState("all");
   const [summary, setSummary] = useState(null);
   const [fraudByType, setFraudByType] = useState([]);
   const [analysts, setAnalysts] = useState([]);
@@ -28,24 +47,28 @@ export const Reports = () => {
   const fetchReports = useCallback(async () => {
     setLoading(true);
     setError(null);
+    const params = getDateParams(dateRange);
     try {
       const [sumRes, typeRes, analystRes] = await Promise.all([
-        api.get("/reports/summary"),
-        api.get("/reports/fraud-by-type"),
-        api.get("/reports/analyst-workload"),
+        api.get("/reports/summary", { params }),
+        api.get("/reports/fraud-by-type", { params }),
+        api.get("/reports/analyst-workload", { params }),
       ]);
 
       if (sumRes.data.success) setSummary(sumRes.data.data);
       if (typeRes.data.success) setFraudByType(typeRes.data.data || []);
       if (analystRes.data.success) setAnalysts(analystRes.data.data || []);
     } catch (err) {
+      setSummary(null);
+      setFraudByType([]);
+      setAnalysts([]);
       setError(
         err.response?.data?.message || "Failed to generate fraud analytics reports."
       );
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [dateRange]);
 
   useEffect(() => {
     let active = true;
@@ -109,6 +132,29 @@ export const Reports = () => {
         description="Executive risk screening summaries, payment channel vulnerability breakdown, and investigator workload distribution."
         actions={
           <>
+            <div
+              className="inline-flex items-center bg-white border border-[#E7E2DE] rounded-lg p-1 shadow-2xs"
+              role="group"
+              aria-label="Report date range filter"
+            >
+              <span className="pl-2 pr-1 text-[#78716C]" aria-hidden="true">
+                <CalendarIcon className="w-3.5 h-3.5" />
+              </span>
+              {DATE_RANGES.map((range) => (
+                <button
+                  key={range.id}
+                  type="button"
+                  onClick={() => setDateRange(range.id)}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                    dateRange === range.id
+                      ? "bg-[#620902] text-white"
+                      : "text-[#57534E] hover:text-[#1F1B19] hover:bg-[#FAF8F6]"
+                  }`}
+                >
+                  {range.label}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               onClick={fetchReports}
@@ -121,7 +167,7 @@ export const Reports = () => {
             <button
               type="button"
               onClick={handleExportCsv}
-              disabled={loading || !summary}
+              disabled={loading || Boolean(error) || !summary}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#620902] hover:bg-[#4D0701] text-white text-xs font-semibold rounded-lg transition-colors disabled:opacity-45 shadow-2xs"
             >
               <DownloadIcon className="w-3.5 h-3.5" />
@@ -131,16 +177,14 @@ export const Reports = () => {
         }
       />
 
-      {error && (
-        <ErrorState
-          title="Could not load report data"
-          message={error}
-          onRetry={fetchReports}
-        />
-      )}
-
       {loading ? (
         <LoadingSkeleton rows={2} />
+      ) : error || !summary ? (
+        <ErrorState
+          title="Could not load report data"
+          message={error || "Report analytics are currently unavailable."}
+          onRetry={fetchReports}
+        />
       ) : (
         <>
           {/* Summary Breakdown Cards */}

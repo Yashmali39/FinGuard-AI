@@ -180,12 +180,13 @@ describe("FinGuard AI — Phase 2 Single-Bank Integration, Concurrency & Securit
   });
 
   it("17.2 ApiCredential lifecycle: one-time secret, no keyHash leak, rotation, revocation, expiration & scopes", async () => {
+    const uniqueSlug = `upi-switch-${Date.now()}`;
     const createRes = await req("/api/v1/integration/credentials", {
       method: "POST",
       headers: { Authorization: `Bearer ${adminToken}` },
       body: {
         name: "UPI Payment Switch",
-        serviceIdentity: "upi-switch",
+        serviceIdentity: uniqueSlug,
         scopes: ["SCREENING_WRITE"],
         expiresInDays: 30,
       },
@@ -253,7 +254,7 @@ describe("FinGuard AI — Phase 2 Single-Bank Integration, Concurrency & Securit
     assert.equal(rotateRes.status, 200);
     const rotatedId = rotateRes.data.data.credential.id;
     const rotatedKey = rotateRes.data.data.rawKey;
-    assert.equal(rotateRes.data.data.credential.serviceIdentity, "upi-switch");
+    assert.equal(rotateRes.data.data.credential.serviceIdentity, uniqueSlug);
     assert.notEqual(rotatedKey, rawKey);
 
     const oldKeyRes = await req("/api/v1/screening/evaluate", {

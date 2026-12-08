@@ -60,6 +60,7 @@ export const ApiCredentials = () => {
         setCredentials(res.data.data || []);
       }
     } catch (err) {
+      setCredentials([]);
       setError(err.response?.data?.message || "Failed to load API credentials.");
     } finally {
       setLoading(false);
@@ -337,18 +338,26 @@ export const ApiCredentials = () => {
         </div>
       )}
 
-      <DataTable
-        columns={columns}
-        rows={credentials}
-        loading={loading}
-        emptyState={
-          <EmptyState
-            icon={KeyIcon}
-            title="No API credentials provisioned"
-            description="Generate scoped credentials for internal payment services such as UPI, Card Processing, or Internet Banking."
-          />
-        }
-      />
+      {error ? (
+        <ErrorState
+          title="Credential Management Error"
+          message={error}
+          onRetry={fetchCredentials}
+        />
+      ) : (
+        <DataTable
+          columns={columns}
+          rows={credentials}
+          loading={loading}
+          emptyState={
+            <EmptyState
+              icon={KeyIcon}
+              title="No API credentials provisioned"
+              description="Generate scoped credentials for internal payment services such as UPI, Card Processing, or Internet Banking."
+            />
+          }
+        />
+      )}
 
       {/* Create Credential Modal */}
       {showCreateModal && (

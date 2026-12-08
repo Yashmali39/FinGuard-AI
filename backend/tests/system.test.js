@@ -215,6 +215,7 @@ describe("FinGuard AI — Phase 1 Regression & Decoupled Fraud Platform Verifica
         transactionType: "UPI",
         occurredAt: "2026-12-08T08:30:00Z", // 14:00 IST
         deviceType: "Mobile",
+        context: { isForeignIp: false, locationMismatch: false },
       },
     });
 
@@ -254,7 +255,7 @@ describe("FinGuard AI — Phase 1 Regression & Decoupled Fraud Platform Verifica
         transactionType: "IMPS",
         occurredAt: "2026-12-07T20:30:00Z", // 02:00 IST
         deviceType: "Desktop",
-        context: { locationMismatch: true },
+        context: { isForeignIp: false, locationMismatch: true },
       },
     });
 

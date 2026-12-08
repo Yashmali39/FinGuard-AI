@@ -43,6 +43,8 @@ export const IntegrationLogs = () => {
           setPagination(res.data.pagination || { page: 1, totalPages: 1, total: 0 });
         }
       } catch (err) {
+        setLogs([]);
+        setPagination({ page: 1, totalPages: 1, total: 0 });
         setError(err.response?.data?.message || "Failed to load integration logs.");
       } finally {
         setLoading(false);
@@ -235,35 +237,35 @@ export const IntegrationLogs = () => {
         </div>
       </FilterBar>
 
-      {error && (
+      {error ? (
         <ErrorState
           title="Could not load integration logs"
           message={error}
           onRetry={() => fetchLogs(pagination.page)}
         />
+      ) : (
+        <DataTable
+          columns={columns}
+          rows={logs}
+          loading={loading}
+          emptyState={
+            <EmptyState
+              icon={ActivityLogIcon}
+              title="No integration requests recorded"
+              description="External API calls to screening, payment outcome, and fraud feedback endpoints will appear here."
+            />
+          }
+          footer={
+            <Pagination
+              page={pagination.page}
+              totalPages={pagination.totalPages}
+              total={pagination.total}
+              itemCount={logs.length}
+              onPageChange={(nextPage) => fetchLogs(nextPage)}
+            />
+          }
+        />
       )}
-
-      <DataTable
-        columns={columns}
-        rows={logs}
-        loading={loading}
-        emptyState={
-          <EmptyState
-            icon={ActivityLogIcon}
-            title="No integration requests recorded"
-            description="External API calls to screening, payment outcome, and fraud feedback endpoints will appear here."
-          />
-        }
-        footer={
-          <Pagination
-            page={pagination.page}
-            totalPages={pagination.totalPages}
-            total={pagination.total}
-            itemCount={logs.length}
-            onPageChange={(nextPage) => fetchLogs(nextPage)}
-          />
-        }
-      />
 
       {selectedLog && (
         <div

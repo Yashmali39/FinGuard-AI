@@ -231,12 +231,38 @@ describe("Phase 2 Unit & Security Verification (No DB Required)", () => {
     assert.equal(scored.decision, "DECLINE");
     assert.equal(scored.evaluationSource, "RULES_FALLBACK");
     assert.equal(scored.isFallback, true);
+    assert.equal(scored.confidence, null);
+    assert.equal(scored.confidenceAvailable, false);
+
+    // P2-F05: Missing risk indicators trigger conservative degraded rules without fabricating 0s
+    const missingCtx = await evaluateTransactionFraud(
+      {
+        amount: 1000,
+        transactionType: "UPI",
+        hour: 14,
+        velocityLastHour: 0,
+        isNewBeneficiary: 0,
+        isForeignIp: null,
+        locationMismatch: null,
+      },
+      { allowFallback: true, mlServiceUrl: "http://127.0.0.1:1" }
+    );
+    assert.equal(missingCtx.evaluationSource, "CONSERVATIVE_DEGRADED_RULES");
+    assert.equal(missingCtx.decision, "STEP_UP");
+    assert.equal(missingCtx.confidence, null);
+    assert.deepEqual(missingCtx.unknownRiskIndicators, ["isForeignIp", "locationMismatch"]);
 
     // Deterministic offline test regardless of whether port 5001 ML service is running
     await assert.rejects(
       () =>
         evaluateTransactionFraud(
-          { amount: 1500, transactionType: "UPI", hour: 12 },
+          {
+            amount: 1500,
+            transactionType: "UPI",
+            hour: 12,
+            isForeignIp: 0,
+            locationMismatch: 0,
+          },
           { allowFallback: false, mlServiceUrl: "http://127.0.0.1:1" }
         ),
       /unavailable/i
@@ -264,6 +290,7 @@ describe("Phase 2 Unit & Security Verification (No DB Required)", () => {
       );
       assert.equal(fallbackResult.isFallback, true);
       assert.equal(fallbackResult.evaluationSource, "RULES_FALLBACK");
+      assert.equal(fallbackResult.confidence, null);
     } finally {
       badMlServer.close();
     }
@@ -291,14 +318,14 @@ describe("Phase 2 Unit & Security Verification (No DB Required)", () => {
     const port = server.address().port;
 
     try {
-      const badOriginRes = await fetch(`http://127.0.0.1:${port}/health`, {
+      const badOriginRes = await fetch(`http://127.0.0.1:${port}/`, {
         headers: { Origin: "https://evil-phishing.example" },
       });
       assert.equal(badOriginRes.status, 403);
       const badData = await badOriginRes.json();
       assert.equal(badData.errorCode, "CORS_ORIGIN_DENIED");
 
-      const allowedOriginRes = await fetch(`http://127.0.0.1:${port}/health`, {
+      const allowedOriginRes = await fetch(`http://127.0.0.1:${port}/`, {
         headers: { Origin: "http://localhost:5173" },
       });
       assert.equal(allowedOriginRes.status, 200);
@@ -307,10 +334,63 @@ describe("Phase 2 Unit & Security Verification (No DB Required)", () => {
         "http://localhost:5173"
       );
 
-      const noOriginRes = await fetch(`http://127.0.0.1:${port}/health`);
+      const noOriginRes = await fetch(`http://127.0.0.1:${port}/`);
       assert.equal(noOriginRes.status, 200);
     } finally {
       server.close();
     }
+  });
+
+  it("12. Strict timestamp validation requires timezone offset, rejects calendar rollovers, and normalizes to UTC", () => {
+    const missingTz = externalScreeningSchema.safeParse({
+      externalTransactionId: "BANK-TS-1",
+      amount: "100.00",
+      currency: "INR",
+      transactionType: "UPI",
+      senderToken: "S1",
+      receiverToken: "R1",
+      occurredAt: "2026-12-08T10:00:00",
+      deviceType: "Mobile",
+    });
+    assert.equal(missingTz.success, false);
+
+    const rollover = externalScreeningSchema.safeParse({
+      externalTransactionId: "BANK-TS-2",
+      amount: "100.00",
+      currency: "INR",
+      transactionType: "UPI",
+      senderToken: "S1",
+      receiverToken: "R1",
+      occurredAt: "2026-02-30T10:00:00Z",
+      deviceType: "Mobile",
+    });
+    assert.equal(rollover.success, false);
+
+    const istNormalized = externalScreeningSchema.safeParse({
+      externalTransactionId: "BANK-TS-3",
+      amount: "100.00",
+      currency: "INR",
+      transactionType: "UPI",
+      senderToken: "S1",
+      receiverToken: "R1",
+      occurredAt: "2026-12-08T15:30:00+05:30",
+      deviceType: "Mobile",
+    });
+    assert.equal(istNormalized.success, true);
+    assert.equal(istNormalized.data.occurredAt, "2026-12-08T10:00:00.000Z");
+
+    // P2-F05: Caller cannot override server-derived isNewBeneficiary via context
+    const overrideAttempt = externalScreeningSchema.safeParse({
+      externalTransactionId: "BANK-CTX-1",
+      amount: "100.00",
+      currency: "INR",
+      transactionType: "UPI",
+      senderToken: "S1",
+      receiverToken: "R1",
+      occurredAt: "2026-12-08T10:00:00Z",
+      deviceType: "Mobile",
+      context: { isNewBeneficiary: false, isForeignIp: false, locationMismatch: false },
+    });
+    assert.equal(overrideAttempt.success, false);
   });
 });

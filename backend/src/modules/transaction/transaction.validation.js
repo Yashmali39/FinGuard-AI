@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { strictIsoTimestampSchema } from "../../utils/timestamp.js";
 
 const amountSchema = z
   .union([z.number(), z.string().trim()])
@@ -78,11 +79,10 @@ export const createTransactionSchema = z
     city: optionalNullableString(100),
     state: optionalNullableString(100),
     country: optionalNullableString(100),
-    occurredAt: z
-      .string()
-      .trim()
-      .refine((val) => !Number.isNaN(new Date(val).getTime()), "Invalid occurredAt timestamp")
-      .optional(),
+    occurredAt: strictIsoTimestampSchema({
+      fieldName: "occurredAt",
+      disallowFuture: true,
+    }).optional(),
   })
   .strict();
 
@@ -105,13 +105,10 @@ export const paymentOutcomeSchema = z
         message: "paymentOutcome must be PENDING, SETTLED, CANCELLED, or DECLINED",
       }),
     }),
-    occurredAt: z
-      .string()
-      .trim()
-      .refine((val) => {
-        const parsed = new Date(val);
-        return !Number.isNaN(parsed.getTime()) && parsed.getTime() <= Date.now() + 5 * 60 * 1000;
-      }, "occurredAt must be a valid ISO-8601 timestamp not in the future"),
+    occurredAt: strictIsoTimestampSchema({
+      fieldName: "occurredAt",
+      disallowFuture: true,
+    }),
   })
   .strict();
 
@@ -138,13 +135,10 @@ export const fraudFeedbackSchema = z
       .trim()
       .min(3, "Feedback reason is required")
       .max(500),
-    occurredAt: z
-      .string()
-      .trim()
-      .refine((val) => {
-        const parsed = new Date(val);
-        return !Number.isNaN(parsed.getTime()) && parsed.getTime() <= Date.now() + 5 * 60 * 1000;
-      }, "occurredAt must be a valid ISO-8601 timestamp not in the future"),
+    occurredAt: strictIsoTimestampSchema({
+      fieldName: "occurredAt",
+      disallowFuture: true,
+    }),
   })
   .strict();
 

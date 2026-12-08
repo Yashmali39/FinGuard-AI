@@ -1,14 +1,101 @@
+import { Prisma } from "@prisma/client";
 import { redactSensitiveString } from "../utils/sanitizer.js";
+
+const PRISMA_UNAVAILABLE_CODES = new Set([
+  "P1000",
+  "P1001",
+  "P1002",
+  "P1008",
+  "P1017",
+  "P2024",
+]);
+
+const PRISMA_SCHEMA_CODES = new Set(["P2021", "P2022"]);
+
+const mapPrismaError = (err) => {
+  if (err instanceof Prisma.PrismaClientKnownRequestError) {
+    if (PRISMA_SCHEMA_CODES.has(err.code)) {
+      return {
+        statusCode: 503,
+        errorCode: "DATABASE_SCHEMA_INCOMPATIBLE",
+        message:
+          "Service database schema is not compatible or migrations are pending. Contact your system administrator.",
+      };
+    }
+    if (PRISMA_UNAVAILABLE_CODES.has(err.code)) {
+      return {
+        statusCode: 503,
+        errorCode: "DATABASE_UNAVAILABLE",
+        message: "Database service is currently unavailable. Please retry shortly.",
+      };
+    }
+    if (err.code === "P2002") {
+      return {
+        statusCode: 409,
+        errorCode: "UNIQUE_CONSTRAINT_CONFLICT",
+        message: "A record with this unique identifier already exists.",
+      };
+    }
+    if (err.code === "P2003") {
+      return {
+        statusCode: 409,
+        errorCode: "REFERENCE_CONFLICT",
+        message: "Referenced record does not exist or cannot be modified.",
+      };
+    }
+    if (err.code === "P2025") {
+      return {
+        statusCode: 404,
+        errorCode: "RECORD_NOT_FOUND",
+        message: "Requested record was not found.",
+      };
+    }
+    return {
+      statusCode: 500,
+      errorCode: "DATABASE_OPERATION_FAILED",
+      message: "A database operation could not be completed.",
+    };
+  }
+
+  if (err instanceof Prisma.PrismaClientInitializationError) {
+    return {
+      statusCode: 503,
+      errorCode: "DATABASE_UNAVAILABLE",
+      message: "Database service is currently unavailable. Please retry shortly.",
+    };
+  }
+
+  if (
+    err instanceof Prisma.PrismaClientValidationError ||
+    err instanceof Prisma.PrismaClientUnknownRequestError ||
+    err instanceof Prisma.PrismaClientRustPanicError
+  ) {
+    return {
+      statusCode: 500,
+      errorCode: "DATABASE_OPERATION_FAILED",
+      message: "A database operation could not be completed.",
+    };
+  }
+
+  return null;
+};
 
 const errorHandler = (err, req, res, next) => {
   const correlationId = req.requestId || null;
 
-  // Log server errors without leaking raw API keys or secrets
-  if (!err.statusCode || err.statusCode >= 500) {
+  const mappedPrisma = mapPrismaError(err);
+  if (mappedPrisma) {
     console.error(
-      `Internal Server Error [${correlationId || "no-cid"}]:`,
-      redactSensitiveString(err.message || "Unknown error")
+      `Database Error [${correlationId || "no-cid"}] (${err.code || err.name}):`,
+      redactSensitiveString(err.message || "Prisma error")
     );
+
+    return res.status(mappedPrisma.statusCode).json({
+      success: false,
+      message: mappedPrisma.message,
+      errorCode: mappedPrisma.errorCode,
+      ...(correlationId && { correlationId }),
+    });
   }
 
   // Handle CORS rejection cleanly
@@ -17,29 +104,6 @@ const errorHandler = (err, req, res, next) => {
       success: false,
       message: "Origin is not permitted by FinGuard AI CORS policy.",
       errorCode: "CORS_ORIGIN_DENIED",
-      ...(correlationId && { correlationId }),
-    });
-  }
-
-  // Handle Prisma unique constraint violation (P2002)
-  if (err.code === "P2002") {
-    const target = Array.isArray(err.meta?.target)
-      ? err.meta.target.join(", ")
-      : err.meta?.target || "Field";
-    return res.status(409).json({
-      success: false,
-      message: `A record with this ${target} already exists.`,
-      errorCode: "UNIQUE_CONSTRAINT_CONFLICT",
-      ...(correlationId && { correlationId }),
-    });
-  }
-
-  // Handle Prisma record not found (P2025)
-  if (err.code === "P2025") {
-    return res.status(404).json({
-      success: false,
-      message: err.meta?.cause || "Record not found.",
-      errorCode: "RECORD_NOT_FOUND",
       ...(correlationId && { correlationId }),
     });
   }
@@ -65,10 +129,18 @@ const errorHandler = (err, req, res, next) => {
   }
 
   const statusCode = err.statusCode || 500;
-  const message =
-    statusCode >= 500 && process.env.NODE_ENV === "production"
-      ? "Internal Server Error"
-      : redactSensitiveString(err.message || "Internal Server Error");
+  if (statusCode >= 500) {
+    console.error(
+      `Internal Server Error [${correlationId || "no-cid"}]:`,
+      redactSensitiveString(err.message || "Unknown error")
+    );
+  }
+
+  // Never leak raw 5xx internal exception messages or stack traces to clients
+  const clientMessage =
+    statusCode >= 500
+      ? "An unexpected service error occurred. Please reference the correlation ID if contacting support."
+      : redactSensitiveString(err.message || "Request could not be processed.");
 
   if (err.retryAfterSeconds) {
     res.setHeader("Retry-After", String(err.retryAfterSeconds));
@@ -76,7 +148,7 @@ const errorHandler = (err, req, res, next) => {
 
   res.status(statusCode).json({
     success: false,
-    message,
+    message: clientMessage,
     ...(err.errorCode && { errorCode: err.errorCode }),
     ...(err.retryable !== undefined && { retryable: err.retryable }),
     ...(correlationId && { correlationId }),

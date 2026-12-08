@@ -27,14 +27,24 @@ export const deriveHourInTimezone = (date, timeZone = env.SCREENING_HOUR_TIMEZON
   return parsed === 24 ? 0 : parsed;
 };
 
-const buildCanonicalRequestObject = (input, externalTransactionId, occurredAtIso) => ({
-  externalTransactionId,
+const normalizeOptionalBoolean = (val) => (typeof val === "boolean" ? val : null);
+
+/**
+ * Builds canonical request payload for fingerprinting.
+ * For sandbox playground requests with omitted optional externalTransactionId/occurredAt,
+ * preserves null in the fingerprint so retries with the same Idempotency-Key match cleanly.
+ */
+const buildCanonicalRequestObject = (
+  input,
+  { externalTransactionIdForHash, occurredAtForHash }
+) => ({
+  externalTransactionId: externalTransactionIdForHash,
   amount: input.amount,
   currency: input.currency,
   transactionType: input.transactionType,
   senderToken: input.senderToken,
   receiverToken: input.receiverToken,
-  occurredAt: occurredAtIso,
+  occurredAt: occurredAtForHash,
   deviceType: input.deviceType,
   deviceId: input.deviceId || null,
   ipAddress: input.ipAddress || null,
@@ -45,12 +55,10 @@ const buildCanonicalRequestObject = (input, externalTransactionId, occurredAtIso
         country: input.location.country || null,
       }
     : null,
-  context: input.context
-    ? {
-        isForeignIp: Boolean(input.context.isForeignIp),
-        locationMismatch: Boolean(input.context.locationMismatch),
-      }
-    : null,
+  context: {
+    isForeignIp: normalizeOptionalBoolean(input.context?.isForeignIp),
+    locationMismatch: normalizeOptionalBoolean(input.context?.locationMismatch),
+  },
 });
 
 const parseExplanationJson = (raw) => {
@@ -85,13 +93,19 @@ const formatScreeningResponse = ({
     paymentOutcome: transaction.paymentOutcome,
     riskScore: riskAssessment.riskScore,
     riskCategory: riskAssessment.prediction,
+    confidence: riskAssessment.confidence ?? null,
+    confidenceAvailable: riskAssessment.confidence !== null && riskAssessment.confidence !== undefined,
     requiresAuth: decision === "STEP_UP",
     reasonCodes: Array.isArray(details.reasonCodes) ? details.reasonCodes : [],
     indicators: Array.isArray(details.indicators) ? details.indicators : [],
+    unknownRiskIndicators: Array.isArray(details.unknownRiskIndicators)
+      ? details.unknownRiskIndicators
+      : [],
     decisionReason: details.explanation || riskAssessment.explanation,
     explanation: details.explanation || riskAssessment.explanation,
     modelVersion: riskAssessment.modelVersion,
-    evaluationSource: riskAssessment.evaluationSource || (details.isFallback ? "RULES_FALLBACK" : "ML"),
+    evaluationSource:
+      riskAssessment.evaluationSource || (details.isFallback ? "RULES_FALLBACK" : "ML"),
     isFallback: Boolean(details.isFallback),
     isSandbox: Boolean(transaction.isSandbox),
     ingestionSource: transaction.ingestionSource,
@@ -169,6 +183,14 @@ const buildReplayFromCommitted = (committedTx, requestHash, isSandbox) => {
 /**
  * Executes standardized transaction screening for either external banking services
  * or the ADMIN-only sandbox playground.
+ *
+ * Historical feature policy (Phase 2):
+ * - Velocity, amount sum, and beneficiary novelty count committed REALTIME_SCREENING
+ *   records (attempted screenings, not settled payments) in [occurredAt - 60m, occurredAt),
+ *   strictly excluding LEGACY_PHASE1, HISTORICAL_IMPORT, and SANDBOX_PLAYGROUND.
+ * - Active non-expired PROCESSING IdempotencyRecord leases in the same namespace for the
+ *   same senderToken with distinct transaction IDs are included to prevent concurrent bursts
+ *   from under-counting velocity without holding DB locks open across ML network calls.
  */
 export const screenTransaction = async (
   validatedBody,
@@ -185,12 +207,15 @@ export const screenTransaction = async (
 ) => {
   const startedAt = Date.now();
   const rawExternalId = validatedBody.externalTransactionId;
-  const externalTransactionId = isSandbox
-    ? rawExternalId
+  const normalizedSandboxExplicitId =
+    rawExternalId && isSandbox
       ? rawExternalId.toUpperCase().startsWith("SBX-")
         ? rawExternalId
         : `SBX-${rawExternalId}`
-      : `SBX-${crypto.randomUUID().slice(0, 12).toUpperCase()}`
+      : null;
+
+  const externalTransactionId = isSandbox
+    ? normalizedSandboxExplicitId || `SBX-${crypto.randomUUID().slice(0, 12).toUpperCase()}`
     : rawExternalId;
 
   const occurredAt = validatedBody.occurredAt
@@ -198,16 +223,17 @@ export const screenTransaction = async (
     : new Date();
   const occurredAtIso = occurredAt.toISOString();
 
-  const namespace = isSandbox ? "SANDBOX_SCREENING" : "EXTERNAL_SCREENING";
+  const namespace = isSandbox ? "SANDBOX:PLAYGROUND_SCREENING" : "SANDBOX:EXTERNAL_SCREENING";
   const serviceIdentity = isSandbox
-    ? `admin-playground:${adminUser?.id || "admin"}`
+    ? `admin:${adminUser?.id || "admin"}`
     : serviceCredential?.serviceIdentity || "external-service";
 
-  const canonicalPayload = buildCanonicalRequestObject(
-    validatedBody,
-    externalTransactionId,
-    occurredAtIso
-  );
+  const canonicalPayload = buildCanonicalRequestObject(validatedBody, {
+    externalTransactionIdForHash: isSandbox
+      ? normalizedSandboxExplicitId
+      : externalTransactionId,
+    occurredAtForHash: validatedBody.occurredAt ? occurredAtIso : null,
+  });
   const requestHash = hashCanonicalPayload(canonicalPayload);
 
   let slot = null;
@@ -219,6 +245,9 @@ export const screenTransaction = async (
       operation,
       requestHash,
       externalTransactionId,
+      senderToken: validatedBody.senderToken,
+      amount: validatedBody.amount,
+      occurredAt,
       leaseMs,
       waitMs,
     });
@@ -233,7 +262,7 @@ export const screenTransaction = async (
   }
 
   try {
-    // Secondary guard: prevent duplicate logical transaction across different idempotency keys
+    // Secondary guard: enforce global externalTransactionId uniqueness across services & keys
     const existingTx = await fetchCommittedTransaction(externalTransactionId);
     if (existingTx) {
       const replay = buildReplayFromCommitted(existingTx, requestHash, isSandbox);
@@ -252,63 +281,114 @@ export const screenTransaction = async (
       return replay.responseBody;
     }
 
-    // Derive server-side historical velocity & beneficiary novelty (isolated by sandbox flag)
+    // Event-time bounded historical feature derivation (strictly isolated by source & sandbox)
     const velocityWindowStart = new Date(occurredAt.getTime() - 60 * 60 * 1000);
     const historyFilter = isSandbox
-      ? { isSandbox: true }
-      : {
-          isSandbox: false,
-          ingestionSource: { in: ["REALTIME_SCREENING", "LEGACY_PHASE1"] },
-        };
+      ? { isSandbox: true, ingestionSource: "SANDBOX_PLAYGROUND" }
+      : { isSandbox: false, ingestionSource: "REALTIME_SCREENING" };
 
-    const [velocityCount, recentTransactions, priorTransfersToRecipient] =
-      await Promise.all([
-        prisma.transaction.count({
-          where: {
-            ...historyFilter,
-            senderAccountNumber: validatedBody.senderToken,
-            createdAt: { gte: velocityWindowStart },
+    const now = new Date();
+    const [
+      velocityCount,
+      recentTransactions,
+      priorTransfersToRecipient,
+      activeConcurrentSlots,
+    ] = await Promise.all([
+      prisma.transaction.count({
+        where: {
+          ...historyFilter,
+          senderAccountNumber: validatedBody.senderToken,
+          occurredAt: {
+            gte: velocityWindowStart,
+            lt: occurredAt,
           },
-        }),
-        prisma.transaction.findMany({
-          where: {
-            ...historyFilter,
-            senderAccountNumber: validatedBody.senderToken,
-            createdAt: { gte: velocityWindowStart },
+        },
+      }),
+      prisma.transaction.findMany({
+        where: {
+          ...historyFilter,
+          senderAccountNumber: validatedBody.senderToken,
+          occurredAt: {
+            gte: velocityWindowStart,
+            lt: occurredAt,
           },
-          select: { amount: true },
-        }),
-        prisma.transaction.count({
-          where: {
-            ...historyFilter,
-            senderAccountNumber: validatedBody.senderToken,
-            receiverAccountNumber: validatedBody.receiverToken,
+        },
+        select: { amount: true },
+      }),
+      prisma.transaction.count({
+        where: {
+          ...historyFilter,
+          senderAccountNumber: validatedBody.senderToken,
+          receiverAccountNumber: validatedBody.receiverToken,
+          occurredAt: { lt: occurredAt },
+        },
+      }),
+      prisma.idempotencyRecord.findMany({
+        where: {
+          namespace,
+          senderToken: validatedBody.senderToken,
+          status: "PROCESSING",
+          leaseExpiresAt: { gt: now },
+          ...(slot?.recordId ? { id: { not: slot.recordId } } : {}),
+          externalTransactionId: { not: externalTransactionId },
+          occurredAt: {
+            gte: velocityWindowStart,
+            lte: occurredAt,
           },
-        }),
-      ]);
+        },
+        select: { amount: true },
+      }),
+    ]);
 
-    const amountSumLastHour = recentTransactions.reduce(
+    const committedAmountSum = recentTransactions.reduce(
       (acc, curr) => acc.plus(new Prisma.Decimal(curr.amount)),
       new Prisma.Decimal(0)
     );
+    const concurrentAmountSum = activeConcurrentSlots.reduce(
+      (acc, curr) =>
+        curr.amount !== null && curr.amount !== undefined
+          ? acc.plus(new Prisma.Decimal(curr.amount))
+          : acc,
+      new Prisma.Decimal(0)
+    );
 
+    const velocityLastHour = velocityCount + activeConcurrentSlots.length;
+    const amountSumLastHour = committedAmountSum.plus(concurrentAmountSum);
     const isNewBeneficiary = priorTransfersToRecipient === 0 ? 1 : 0;
     const hour = deriveHourInTimezone(occurredAt);
+
+    const isForeignIp =
+      typeof validatedBody.context?.isForeignIp === "boolean"
+        ? validatedBody.context.isForeignIp
+          ? 1
+          : 0
+        : null;
+    const locationMismatch =
+      typeof validatedBody.context?.locationMismatch === "boolean"
+        ? validatedBody.context.locationMismatch
+          ? 1
+          : 0
+        : null;
+
+    const unknownIndicators = [
+      ...(isForeignIp === null ? ["isForeignIp"] : []),
+      ...(locationMismatch === null ? ["locationMismatch"] : []),
+    ];
 
     const features = {
       amount: Number(validatedBody.amount),
       transactionType: validatedBody.transactionType,
       hour,
-      velocityLastHour: velocityCount,
+      velocityLastHour,
       amountSumLastHour: Number(amountSumLastHour.toFixed(2)),
       isNewBeneficiary,
       deviceType: validatedBody.deviceType,
-      isForeignIp: validatedBody.context?.isForeignIp ? 1 : 0,
-      locationMismatch: validatedBody.context?.locationMismatch ? 1 : 0,
+      isForeignIp,
+      locationMismatch,
     };
 
-    // Execute ML inference / fallback OUTSIDE any DB transaction
-    const evaluation = await evaluateFraudFn(features);
+    // Execute ML inference / conservative fallback OUTSIDE any DB transaction
+    const evaluation = await evaluateFraudFn(features, { unknownIndicators });
 
     if (
       !evaluation ||
@@ -363,10 +443,13 @@ export const screenTransaction = async (
         decision: evaluation.decision,
         reasonCodes: evaluation.reasonCodes || [],
         indicators: evaluation.indicators || [],
+        unknownRiskIndicators: evaluation.unknownRiskIndicators || [],
         explanation: evaluation.explanation,
         isFallback: Boolean(evaluation.isFallback),
-        evaluationSource: evaluation.evaluationSource || (evaluation.isFallback ? "RULES_FALLBACK" : "ML"),
+        evaluationSource:
+          evaluation.evaluationSource || (evaluation.isFallback ? "RULES_FALLBACK" : "ML"),
         criticalRuleTriggered: Boolean(evaluation.criticalRuleTriggered),
+        concurrentInFlightCount: activeConcurrentSlots.length,
         featuresUsed: features,
       });
 
@@ -375,7 +458,8 @@ export const screenTransaction = async (
           transactionId: transactionRecord.id,
           riskScore: Math.round(evaluation.riskScore),
           prediction: evaluation.prediction,
-          confidence: Number(evaluation.confidence ?? 0.5),
+          confidence:
+            typeof evaluation.confidence === "number" ? evaluation.confidence : null,
           modelVersion: evaluation.modelVersion,
           evaluationSource:
             evaluation.evaluationSource || (evaluation.isFallback ? "RULES_FALLBACK" : "ML"),
@@ -447,7 +531,6 @@ export const screenTransaction = async (
 
     return committed;
   } catch (err) {
-    // Handle concurrent race on Transaction.transactionId across different idempotency keys
     if (err.code === "P2002") {
       const committedTx = await fetchCommittedTransaction(externalTransactionId);
       if (committedTx) {

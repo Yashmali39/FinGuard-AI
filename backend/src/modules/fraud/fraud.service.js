@@ -5,11 +5,14 @@ const VALID_DECISIONS = new Set(["APPROVE", "STEP_UP", "DECLINE"]);
 const VALID_PREDICTIONS = new Set(["SAFE", "SUSPICIOUS", "FRAUD"]);
 
 /**
- * Fallback rule-based fraud scoring engine.
- * Activated whenever the Python ML service is unavailable, slow, or offline.
- * Implements transparent, safety-first heuristics so transactions are NEVER blindly approved.
+ * Deterministic rule-based fraud scoring engine.
+ * Used both when the Python ML service is offline (RULES_FALLBACK_V1) and when
+ * required risk context indicators are unknown/omitted (CONSERVATIVE_DEGRADED_V1).
+ * Never fabricates uncalibrated confidence values (returns confidence: null).
  */
-export const scoreWithFallbackRules = (features) => {
+export const scoreWithFallbackRules = (features, options = {}) => {
+  const { unknownIndicators = [] } = options;
+
   const amount = Number(features.amount || 0);
   if (!Number.isFinite(amount) || amount <= 0) {
     throw new ApiError(
@@ -22,12 +25,17 @@ export const scoreWithFallbackRules = (features) => {
   const velocity = Number(features.velocityLastHour || 0);
   const hour = Number(features.hour ?? 12);
   const isNewBeneficiary = Number(features.isNewBeneficiary || 0);
-  const isForeignIp = Number(features.isForeignIp || 0);
-  const locationMismatch = Number(features.locationMismatch || 0);
+  const isForeignIp = features.isForeignIp === null || features.isForeignIp === undefined
+    ? null
+    : Number(features.isForeignIp);
+  const locationMismatch =
+    features.locationMismatch === null || features.locationMismatch === undefined
+      ? null
+      : Number(features.locationMismatch);
 
   const indicators = [];
   const reasonCodes = [];
-  let score = 5; // Base legitimate risk baseline
+  let score = 5;
 
   // 1. Transaction Velocity
   if (velocity >= 5) {
@@ -46,17 +54,23 @@ export const scoreWithFallbackRules = (features) => {
   if (amount >= 500000) {
     score += 50;
     reasonCodes.push("CRITICAL_AMOUNT");
-    indicators.push(`Critical transaction value exceeding ₹500,000 (Amount: ₹${amount.toLocaleString("en-IN")})`);
+    indicators.push(
+      `Critical transaction value exceeding ₹500,000 (Amount: ₹${amount.toLocaleString("en-IN")})`
+    );
   } else if (amount >= 150000) {
     score += 30;
     reasonCodes.push("UNUSUAL_AMOUNT");
-    indicators.push(`High transaction value (Amount: ₹${amount.toLocaleString("en-IN")})`);
+    indicators.push(
+      `High transaction value (Amount: ₹${amount.toLocaleString("en-IN")})`
+    );
   }
 
   if (amount >= 75000 && isNewBeneficiary === 1) {
     score += 30;
     reasonCodes.push("LARGE_NEW_BENEFICIARY_TRANSFER");
-    indicators.push(`Large payment to newly added beneficiary: ₹${amount.toLocaleString("en-IN")}`);
+    indicators.push(
+      `Large payment to newly added beneficiary: ₹${amount.toLocaleString("en-IN")}`
+    );
   } else if (isNewBeneficiary === 1) {
     score += 12;
     reasonCodes.push("NEW_BENEFICIARY");
@@ -74,7 +88,7 @@ export const scoreWithFallbackRules = (features) => {
     }
   }
 
-  // 4. IP & Geolocation
+  // 4. IP & Geolocation (explicit vs unknown)
   if (isForeignIp === 1) {
     score += 35;
     reasonCodes.push("FOREIGN_IP_RISK");
@@ -87,7 +101,24 @@ export const scoreWithFallbackRules = (features) => {
     indicators.push("Location mismatch between account registration and device location");
   }
 
-  // Clamp score between 0 and 100
+  const missingList =
+    unknownIndicators.length > 0
+      ? unknownIndicators
+      : [
+          ...(isForeignIp === null ? ["isForeignIp"] : []),
+          ...(locationMismatch === null ? ["locationMismatch"] : []),
+        ];
+
+  const hasUnknownIndicators = missingList.length > 0;
+  if (hasUnknownIndicators) {
+    // Conservative uncertainty surcharge so unknown risk indicators never auto-APPROVE
+    score = Math.max(score + missingList.length * 15, 35);
+    reasonCodes.push("UNKNOWN_RISK_CONTEXT");
+    indicators.push(
+      `Conservative degraded evaluation: missing risk indicator(s) [${missingList.join(", ")}] cannot be assumed safe`
+    );
+  }
+
   const finalScore = Math.min(Math.max(score, 0), 100);
 
   let decision;
@@ -111,12 +142,14 @@ export const scoreWithFallbackRules = (features) => {
   return {
     success: true,
     riskScore: finalScore,
-    probability: finalScore / 100,
+    probability: null,
     prediction,
     decision,
-    modelVersion: "RULES_FALLBACK_V1",
-    evaluationSource: "RULES_FALLBACK",
-    confidence: 0.85,
+    modelVersion: hasUnknownIndicators ? "CONSERVATIVE_DEGRADED_V1" : "RULES_FALLBACK_V1",
+    evaluationSource: hasUnknownIndicators ? "CONSERVATIVE_DEGRADED_RULES" : "RULES_FALLBACK",
+    confidence: null,
+    confidenceAvailable: false,
+    unknownRiskIndicators: missingList,
     reasonCodes,
     indicators,
     explanation,
@@ -157,11 +190,40 @@ const deriveReasonCodesFromIndicators = (indicators = [], criticalRule = false) 
 
 /**
  * Main fraud screening entrypoint.
- * Attempts to contact the Python ML microservice first.
- * If unreachable or invalid, engages the transparent fallback rules engine.
+ * Calls the Python ML service only when all model-required indicators are known.
+ * When indicators are unknown/missing, or when ML is unreachable, applies
+ * deterministic conservative rules without fabricating inputs or confidence.
  */
 export const evaluateTransactionFraud = async (features, options = {}) => {
-  const { allowFallback = true, mlServiceUrl = env.ML_SERVICE_URL } = options;
+  const {
+    allowFallback = true,
+    mlServiceUrl = env.ML_SERVICE_URL,
+    unknownIndicators = [],
+  } = options;
+
+  const missingIndicators =
+    unknownIndicators.length > 0
+      ? unknownIndicators
+      : [
+          ...(features.isForeignIp === null || features.isForeignIp === undefined
+            ? ["isForeignIp"]
+            : []),
+          ...(features.locationMismatch === null || features.locationMismatch === undefined
+            ? ["locationMismatch"]
+            : []),
+        ];
+
+  if (missingIndicators.length > 0) {
+    if (!allowFallback) {
+      throw new ApiError(
+        503,
+        "Essential risk context indicators are missing and degraded evaluation is disabled.",
+        { errorCode: "MISSING_ML_INDICATORS" }
+      );
+    }
+    return scoreWithFallbackRules(features, { unknownIndicators: missingIndicators });
+  }
+
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), env.ML_REQUEST_TIMEOUT_MS);
 
@@ -180,7 +242,9 @@ export const evaluateTransactionFraud = async (features, options = {}) => {
         return {
           ...mlResult,
           evaluationSource: "ML",
+          confidenceAvailable: typeof mlResult.confidence === "number",
           isFallback: false,
+          unknownRiskIndicators: [],
           reasonCodes: deriveReasonCodesFromIndicators(
             mlResult.indicators,
             mlResult.criticalRuleTriggered

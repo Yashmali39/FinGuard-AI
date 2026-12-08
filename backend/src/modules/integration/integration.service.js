@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import prisma from "../../lib/prisma.js";
 import env from "../../config/env.js";
 import ApiError from "../../utils/ApiError.js";
@@ -29,8 +30,9 @@ const toServiceSlug = (name) => {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 56);
-  return base.length >= 2 ? base : `svc-${Date.now().toString(36)}`;
+    .slice(0, 48);
+  const suffix = crypto.randomBytes(3).toString("hex");
+  return base.length >= 2 ? `${base}-${suffix}` : `svc-${suffix}`;
 };
 
 const buildDeploymentMetadata = () => {
@@ -93,27 +95,19 @@ export const upsertBankConfig = async (payload, adminUser, correlationId = null)
       updatedById: adminUser.id,
     };
 
-    const saved = existing
-      ? await tx.bankConfig.update({
-          where: { singletonKey: "DEFAULT" },
-          data,
-          include: {
-            updatedBy: {
-              select: { id: true, name: true, email: true, userId: true },
-            },
-          },
-        })
-      : await tx.bankConfig.create({
-          data: {
-            singletonKey: "DEFAULT",
-            ...data,
-          },
-          include: {
-            updatedBy: {
-              select: { id: true, name: true, email: true, userId: true },
-            },
-          },
-        });
+    const saved = await tx.bankConfig.upsert({
+      where: { singletonKey: "DEFAULT" },
+      create: {
+        singletonKey: "DEFAULT",
+        ...data,
+      },
+      update: data,
+      include: {
+        updatedBy: {
+          select: { id: true, name: true, email: true, userId: true },
+        },
+      },
+    });
 
     await recordAuditLog(
       {
@@ -223,6 +217,20 @@ export const createCredential = async (payload, adminUser, correlationId = null)
   const serviceIdentity = payload.serviceIdentity || toServiceSlug(payload.name);
 
   const credential = await prisma.$transaction(async (tx) => {
+    if (payload.serviceIdentity) {
+      const existingService = await tx.apiCredential.findFirst({
+        where: { serviceIdentity },
+        select: { id: true },
+      });
+      if (existingService) {
+        throw new ApiError(
+          409,
+          "serviceIdentity is already assigned to an existing service credential. Use credential rotation to replace keys or choose a distinct serviceIdentity.",
+          { errorCode: "SERVICE_IDENTITY_IN_USE" }
+        );
+      }
+    }
+
     const created = await tx.apiCredential.create({
       data: {
         serviceIdentity,
@@ -276,15 +284,20 @@ export const rotateCredential = async (
   const { keyPrefix, rawKey, keyHash } = generateApiCredentialSecret();
 
   return prisma.$transaction(async (tx) => {
-    const existing = await tx.apiCredential.findUnique({
-      where: { id: credentialId },
-    });
+    // Row-lock the credential so concurrent rotation/revocation cannot both succeed
+    const locked = await tx.$queryRaw`
+      SELECT id, status FROM "ApiCredential" WHERE id = ${credentialId} FOR UPDATE
+    `;
 
-    if (!existing) {
+    if (!locked || locked.length === 0) {
       throw new ApiError(404, "API credential not found", {
         errorCode: "CREDENTIAL_NOT_FOUND",
       });
     }
+
+    const existing = await tx.apiCredential.findUnique({
+      where: { id: credentialId },
+    });
 
     if (existing.status !== "ACTIVE") {
       throw new ApiError(409, "Only ACTIVE credentials can be rotated.", {
@@ -360,28 +373,40 @@ export const rotateCredential = async (
 
 export const revokeCredential = async (credentialId, adminUser, correlationId = null) => {
   return prisma.$transaction(async (tx) => {
-    const existing = await tx.apiCredential.findUnique({
-      where: { id: credentialId },
-    });
+    // Row-lock the credential so concurrent revocation/rotation cannot both transition it
+    const locked = await tx.$queryRaw`
+      SELECT id, status FROM "ApiCredential" WHERE id = ${credentialId} FOR UPDATE
+    `;
 
-    if (!existing) {
+    if (!locked || locked.length === 0) {
       throw new ApiError(404, "API credential not found", {
         errorCode: "CREDENTIAL_NOT_FOUND",
       });
     }
 
-    if (existing.status !== "ACTIVE") {
-      throw new ApiError(409, `Credential is already ${existing.status}.`, {
+    if (locked[0].status !== "ACTIVE") {
+      throw new ApiError(409, `Credential is already ${locked[0].status}.`, {
         errorCode: "CREDENTIAL_ALREADY_INACTIVE",
       });
     }
 
-    const updated = await tx.apiCredential.update({
-      where: { id: credentialId },
+    const now = new Date();
+    const conditionalUpdate = await tx.apiCredential.updateMany({
+      where: { id: credentialId, status: "ACTIVE" },
       data: {
         status: "REVOKED",
-        revokedAt: new Date(),
+        revokedAt: now,
       },
+    });
+
+    if (conditionalUpdate.count !== 1) {
+      throw new ApiError(409, "Credential was already rotated or revoked concurrently.", {
+        errorCode: "CREDENTIAL_STATUS_CONFLICT",
+      });
+    }
+
+    const updated = await tx.apiCredential.findUnique({
+      where: { id: credentialId },
       select: SAFE_CREDENTIAL_SELECT,
     });
 

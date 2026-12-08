@@ -25,8 +25,8 @@ export const ApiPlayground = () => {
   const [city, setCity] = useState("");
   const [stateName, setStateName] = useState("");
   const [country, setCountry] = useState("");
-  const [isForeignIp, setIsForeignIp] = useState(false);
-  const [locationMismatch, setLocationMismatch] = useState(false);
+  const [isForeignIp, setIsForeignIp] = useState("false");
+  const [locationMismatch, setLocationMismatch] = useState("false");
 
   const [submitting, setSubmitting] = useState(false);
   const [httpStatus, setHttpStatus] = useState(null);
@@ -35,15 +35,19 @@ export const ApiPlayground = () => {
 
   const requestPayload = useMemo(() => {
     const payload = {
-      externalTransactionId: externalTransactionId.trim() || undefined,
       amount: amount.trim(),
       currency: "INR",
       transactionType,
       senderToken: senderToken.trim(),
       receiverToken: receiverToken.trim(),
-      occurredAt: occurredAt.trim(),
       deviceType,
     };
+    if (externalTransactionId.trim()) {
+      payload.externalTransactionId = externalTransactionId.trim();
+    }
+    if (occurredAt.trim()) {
+      payload.occurredAt = occurredAt.trim();
+    }
     if (deviceId.trim()) payload.deviceId = deviceId.trim();
     if (ipAddress.trim()) payload.ipAddress = ipAddress.trim();
     if (city.trim() || stateName.trim() || country.trim()) {
@@ -52,8 +56,14 @@ export const ApiPlayground = () => {
       if (stateName.trim()) payload.location.state = stateName.trim();
       if (country.trim()) payload.location.country = country.trim();
     }
-    if (isForeignIp || locationMismatch) {
-      payload.context = { isForeignIp, locationMismatch };
+    if (isForeignIp !== "unknown" || locationMismatch !== "unknown") {
+      payload.context = {};
+      if (isForeignIp !== "unknown") {
+        payload.context.isForeignIp = isForeignIp === "true";
+      }
+      if (locationMismatch !== "unknown") {
+        payload.context.locationMismatch = locationMismatch === "true";
+      }
     }
     return payload;
   }, [
@@ -278,13 +288,13 @@ export const ApiPlayground = () => {
 
             <div>
               <label className="block font-medium text-[#1F1B19] mb-1">
-                Occurred At (ISO-8601)
+                Occurred At (Optional ISO-8601 UTC / Offset)
               </label>
               <input
                 type="text"
-                required
                 value={occurredAt}
                 onChange={(e) => setOccurredAt(e.target.value)}
+                placeholder="Leave blank to use server time"
                 className="w-full px-3 py-2 rounded-lg border border-[#E7E2DE] bg-[#FAF8F6] font-mono"
               />
             </div>
@@ -340,25 +350,35 @@ export const ApiPlayground = () => {
             />
           </div>
 
-          <div className="flex flex-wrap gap-4 pt-1">
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={isForeignIp}
-                onChange={(e) => setIsForeignIp(e.target.checked)}
-                className="accent-[#620902]"
-              />
-              <span>Context: Foreign IP / Proxy</span>
-            </label>
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={locationMismatch}
-                onChange={(e) => setLocationMismatch(e.target.checked)}
-                className="accent-[#620902]"
-              />
-              <span>Context: Location Mismatch</span>
-            </label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+            <div>
+              <label className="block font-medium text-[#1F1B19] mb-1">
+                Context: Foreign IP / Proxy
+              </label>
+              <select
+                value={isForeignIp}
+                onChange={(e) => setIsForeignIp(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-[#E7E2DE] bg-[#FAF8F6]"
+              >
+                <option value="false">False (Explicitly Domestic / Normal)</option>
+                <option value="true">True (Foreign / Proxy Detected)</option>
+                <option value="unknown">Unknown / Omitted (Conservative Degraded)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium text-[#1F1B19] mb-1">
+                Context: Location Mismatch
+              </label>
+              <select
+                value={locationMismatch}
+                onChange={(e) => setLocationMismatch(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-[#E7E2DE] bg-[#FAF8F6]"
+              >
+                <option value="false">False (Explicitly Consistent)</option>
+                <option value="true">True (Mismatch Detected)</option>
+                <option value="unknown">Unknown / Omitted (Conservative Degraded)</option>
+              </select>
+            </div>
           </div>
 
           <div className="flex justify-end pt-3 border-t border-[#E7E2DE]">
@@ -418,6 +438,14 @@ export const ApiPlayground = () => {
                   <div>
                     <span className="text-[#78716C] block">Payment Outcome</span>
                     <StatusBadge value={result.paymentOutcome} />
+                  </div>
+                  <div>
+                    <span className="text-[#78716C] block">Confidence</span>
+                    <span className="font-mono text-[#1F1B19]">
+                      {result.confidenceAvailable && typeof result.confidence === "number"
+                        ? `${(result.confidence * 100).toFixed(1)}%`
+                        : "Unavailable (Deterministic)"}
+                    </span>
                   </div>
                 </div>
 

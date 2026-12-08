@@ -46,6 +46,7 @@ export const BankIntegration = () => {
         }
       }
     } catch (err) {
+      setData(null);
       setError(err.response?.data?.message || "Failed to load bank configuration.");
     } finally {
       setLoading(false);
@@ -171,6 +172,12 @@ export const BankIntegration = () => {
 
       {loading && !data ? (
         <LoadingSkeleton rows={3} />
+      ) : !data ? (
+        <ErrorState
+          title="Bank configuration unavailable"
+          message={error || "Unable to load integration settings."}
+          onRetry={fetchConfig}
+        />
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Left: Bank Identity & Configuration Form */}

@@ -55,6 +55,7 @@ const VARIANT_STYLES = {
   VALIDATION_ERROR: "bg-[#FEF3C7] text-[#B45309] border-[#FDE68A]",
   CONFLICT: "bg-[#FFEDD5] text-[#C2410C] border-[#FED7AA]",
   DEGRADED_ML: "bg-[#FEF3C7] text-[#B45309] border-[#FDE68A]",
+  CONSERVATIVE_DEGRADED_RULES: "bg-[#FEF3C7] text-[#B45309] border-[#FDE68A]",
   SERVICE_UNAVAILABLE: "bg-[#FEE2E2] text-[#B91C1C] border-[#FECACA]",
   ERROR: "bg-[#FEE2E2] text-[#B91C1C] border-[#FECACA]",
   CONFIRMED_LEGITIMATE: "bg-[#DCFCE7] text-[#15803D] border-[#BBF7D0]",

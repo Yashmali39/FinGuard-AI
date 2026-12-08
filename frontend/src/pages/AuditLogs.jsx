@@ -40,6 +40,8 @@ export const AuditLogs = () => {
           setPagination(res.data.pagination || { page: 1, totalPages: 1, total: 0 });
         }
       } catch (err) {
+        setLogs([]);
+        setPagination({ page: 1, totalPages: 1, total: 0 });
         setError(err.response?.data?.message || "Failed to load audit logs.");
       } finally {
         setLoading(false);
@@ -192,35 +194,35 @@ export const AuditLogs = () => {
         </div>
       </FilterBar>
 
-      {error && (
+      {error ? (
         <ErrorState
           title="Could not load audit trail"
           message={error}
           onRetry={() => fetchAuditLogs(pagination.page)}
         />
+      ) : (
+        <DataTable
+          columns={columns}
+          rows={logs}
+          loading={loading}
+          emptyState={
+            <EmptyState
+              icon={ClipboardAuditIcon}
+              title="No audit events recorded"
+              description="Administrative and integration state changes will appear here chronologically."
+            />
+          }
+          footer={
+            <Pagination
+              page={pagination.page}
+              totalPages={pagination.totalPages}
+              total={pagination.total}
+              itemCount={logs.length}
+              onPageChange={(nextPage) => fetchAuditLogs(nextPage)}
+            />
+          }
+        />
       )}
-
-      <DataTable
-        columns={columns}
-        rows={logs}
-        loading={loading}
-        emptyState={
-          <EmptyState
-            icon={ClipboardAuditIcon}
-            title="No audit events recorded"
-            description="Administrative and integration state changes will appear here chronologically."
-          />
-        }
-        footer={
-          <Pagination
-            page={pagination.page}
-            totalPages={pagination.totalPages}
-            total={pagination.total}
-            itemCount={logs.length}
-            onPageChange={(nextPage) => fetchAuditLogs(nextPage)}
-          />
-        }
-      />
 
       {selectedAudit && (
         <div

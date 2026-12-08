@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { strictIsoTimestampSchema } from "../../utils/timestamp.js";
 
 const PROHIBITED_FIELD_NAMES = [
   "paymentOutcome",
@@ -34,7 +35,6 @@ const amountDecimalSchema = z
       });
       return z.NEVER;
     }
-    // Normalize exact decimal string to 2 decimal places for canonical hashing & Prisma.Decimal
     const [whole, frac = ""] = str.split(".");
     return `${whole.replace(/^0+(?=\d)/, "")}.${frac.padEnd(2, "0")}`;
   });
@@ -47,23 +47,19 @@ const locationSchema = z
   })
   .strict();
 
+// Server-derived historical features (such as isNewBeneficiary) cannot be overridden by callers.
+// Missing/null indicators are distinguished from explicit false so conservative degraded scoring applies.
 const contextSchema = z
   .object({
-    isNewBeneficiary: z.boolean().optional(),
-    isForeignIp: z.boolean().optional(),
-    locationMismatch: z.boolean().optional(),
+    isForeignIp: z.boolean().nullable().optional(),
+    locationMismatch: z.boolean().nullable().optional(),
   })
   .strict();
 
-const occurredAtSchema = z
-  .string()
-  .trim()
-  .refine((val) => {
-    const parsed = new Date(val);
-    if (Number.isNaN(parsed.getTime())) return false;
-    // Reject absurd future timestamps beyond 5 minutes of clock skew
-    return parsed.getTime() <= Date.now() + 5 * 60 * 1000;
-  }, "occurredAt must be a valid ISO-8601 timestamp not in the future");
+const occurredAtSchema = strictIsoTimestampSchema({
+  fieldName: "occurredAt",
+  disallowFuture: true,
+});
 
 const baseScreeningShape = {
   amount: amountDecimalSchema,

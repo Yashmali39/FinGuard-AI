@@ -1,14 +1,63 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../../lib/prisma.js";
 
-export const getExecutiveReport = async () => {
-  const operationalWhere = { isSandbox: false };
-  const screenedWhere = { isSandbox: false, riskAssessment: { isNot: null } };
+const buildDateFilter = ({ startDate, endDate } = {}) => {
+  if (!startDate && !endDate) return null;
+  const range = {};
+  if (startDate) {
+    const parsedStart = new Date(startDate);
+    if (!Number.isNaN(parsedStart.getTime())) {
+      range.gte = parsedStart;
+    }
+  }
+  if (endDate) {
+    const parsedEnd = new Date(endDate);
+    if (!Number.isNaN(parsedEnd.getTime())) {
+      parsedEnd.setHours(23, 59, 59, 999);
+      range.lte = parsedEnd;
+    }
+  }
+  return Object.keys(range).length > 0 ? range : null;
+};
+
+/**
+ * Generates executive operational report metrics.
+ * Date filtering semantics:
+ * - Transaction & risk assessment metrics filter by Transaction.createdAt
+ * - Alert metrics filter by Alert.createdAt
+ * - Case metrics filter by FraudCase.openedAt
+ * - FraudFeedback metrics filter by FraudFeedback.createdAt
+ */
+export const getExecutiveReport = async (query = {}) => {
+  const createdAtRange = buildDateFilter(query);
+  const operationalWhere = {
+    isSandbox: false,
+    ...(createdAtRange ? { createdAt: createdAtRange } : {}),
+  };
+  const screenedWhere = {
+    ...operationalWhere,
+    riskAssessment: { isNot: null },
+  };
+  const alertWhere = {
+    transaction: { isSandbox: false },
+    ...(createdAtRange ? { createdAt: createdAtRange } : {}),
+  };
+  const caseWhere = {
+    alert: { transaction: { isSandbox: false } },
+    ...(createdAtRange ? { openedAt: createdAtRange } : {}),
+  };
+  const feedbackWhere = {
+    transaction: { isSandbox: false },
+    ...(createdAtRange ? { createdAt: createdAtRange } : {}),
+  };
 
   const [
     totalReceived,
     screenedTotal,
+    realtimeScreened,
+    legacyPhase1,
     unscreenedHistorical,
+    sandboxExcluded,
     fraudCount,
     suspiciousCount,
     safeCount,
@@ -18,14 +67,27 @@ export const getExecutiveReport = async () => {
     openCases,
     confirmedCases,
     confirmedFraudFeedback,
+    conflictedFeedback,
   ] = await Promise.all([
     prisma.transaction.count({ where: operationalWhere }),
     prisma.transaction.count({ where: screenedWhere }),
     prisma.transaction.count({
+      where: { ...screenedWhere, ingestionSource: "REALTIME_SCREENING" },
+    }),
+    prisma.transaction.count({
+      where: { ...operationalWhere, ingestionSource: "LEGACY_PHASE1" },
+    }),
+    prisma.transaction.count({
       where: {
-        isSandbox: false,
+        ...operationalWhere,
         ingestionSource: "HISTORICAL_IMPORT",
         riskAssessment: null,
+      },
+    }),
+    prisma.transaction.count({
+      where: {
+        isSandbox: true,
+        ...(createdAtRange ? { createdAt: createdAtRange } : {}),
       },
     }),
     prisma.riskAssessment.count({
@@ -37,20 +99,26 @@ export const getExecutiveReport = async () => {
     prisma.riskAssessment.count({
       where: { prediction: "SAFE", transaction: operationalWhere },
     }),
-    prisma.alert.count({ where: { transaction: operationalWhere } }),
-    prisma.alert.count({ where: { status: "OPEN", transaction: operationalWhere } }),
-    prisma.fraudCase.count({ where: { alert: { transaction: operationalWhere } } }),
+    prisma.alert.count({ where: alertWhere }),
+    prisma.alert.count({ where: { ...alertWhere, status: "OPEN" } }),
+    prisma.fraudCase.count({ where: caseWhere }),
+    prisma.fraudCase.count({ where: { ...caseWhere, status: "OPEN" } }),
     prisma.fraudCase.count({
-      where: { status: "OPEN", alert: { transaction: operationalWhere } },
-    }),
-    prisma.fraudCase.count({
-      where: { status: "CONFIRMED_FRAUD", alert: { transaction: operationalWhere } },
+      where: { ...caseWhere, status: "CONFIRMED_FRAUD" },
     }),
     prisma.fraudFeedback.findMany({
       where: {
+        ...feedbackWhere,
         label: "CONFIRMED_FRAUD",
         hasConflict: false,
-        transaction: operationalWhere,
+      },
+      distinct: ["transactionId"],
+      select: { transactionId: true },
+    }),
+    prisma.fraudFeedback.findMany({
+      where: {
+        ...feedbackWhere,
+        hasConflict: true,
       },
       distinct: ["transactionId"],
       select: { transactionId: true },
@@ -61,10 +129,17 @@ export const getExecutiveReport = async () => {
     screenedTotal > 0 ? Number(((fraudCount / screenedTotal) * 100).toFixed(2)) : 0;
 
   return {
+    period: {
+      startDate: query.startDate || null,
+      endDate: query.endDate || null,
+    },
     transactions: {
       total: screenedTotal,
       totalReceived,
+      realtimeScreened,
+      legacyPhase1,
       unscreenedHistorical,
+      sandboxExcluded,
       fraud: fraudCount,
       suspicious: suspiciousCount,
       safe: safeCount,
@@ -80,16 +155,19 @@ export const getExecutiveReport = async () => {
       open: openCases,
       confirmedFraud: confirmedCases,
       confirmedFraudFeedback: confirmedFraudFeedback.length,
+      conflictedFeedback: conflictedFeedback.length,
       closed: totalCases - openCases,
     },
   };
 };
 
-export const getFraudByType = async () => {
+export const getFraudByType = async (query = {}) => {
+  const createdAtRange = buildDateFilter(query);
   const transactions = await prisma.transaction.findMany({
     where: {
       isSandbox: false,
       currency: "INR",
+      ...(createdAtRange ? { createdAt: createdAtRange } : {}),
       riskAssessment: {
         prediction: "FRAUD",
       },
@@ -118,7 +196,8 @@ export const getFraudByType = async () => {
   }));
 };
 
-export const getAnalystWorkload = async () => {
+export const getAnalystWorkload = async (query = {}) => {
+  const createdAtRange = buildDateFilter(query);
   const analysts = await prisma.user.findMany({
     where: {
       isActive: true,
@@ -131,8 +210,18 @@ export const getAnalystWorkload = async () => {
       department: true,
       _count: {
         select: {
-          fraudCases: { where: { alert: { transaction: { isSandbox: false } } } },
-          alerts: { where: { transaction: { isSandbox: false } } },
+          fraudCases: {
+            where: {
+              alert: { transaction: { isSandbox: false } },
+              ...(createdAtRange ? { openedAt: createdAtRange } : {}),
+            },
+          },
+          alerts: {
+            where: {
+              transaction: { isSandbox: false },
+              ...(createdAtRange ? { createdAt: createdAtRange } : {}),
+            },
+          },
         },
       },
     },

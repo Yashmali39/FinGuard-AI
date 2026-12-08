@@ -45,9 +45,16 @@ const dashboardSummary = async (query = {}) => {
   const now = new Date();
   const twentyFourHoursAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
+  const feedbackWhere = {
+    transaction: { isSandbox: false },
+    ...(createdAtRange ? { createdAt: createdAtRange } : {}),
+  };
+
   const [
     totalReceivedTransactions,
     screenedTransactions,
+    realtimeScreenedTransactions,
+    legacyPhase1Transactions,
     unscreenedHistoricalTransactions,
     sandboxTransactions,
     volumeByCurrencyRows,
@@ -68,6 +75,12 @@ const dashboardSummary = async (query = {}) => {
   ] = await Promise.all([
     prisma.transaction.count({ where: operationalTxWhere }),
     prisma.transaction.count({ where: screenedTxWhere }),
+    prisma.transaction.count({
+      where: { ...screenedTxWhere, ingestionSource: "REALTIME_SCREENING" },
+    }),
+    prisma.transaction.count({
+      where: { ...operationalTxWhere, ingestionSource: "LEGACY_PHASE1" },
+    }),
     prisma.transaction.count({
       where: {
         ...operationalTxWhere,
@@ -119,17 +132,17 @@ const dashboardSummary = async (query = {}) => {
     }),
     prisma.fraudFeedback.findMany({
       where: {
+        ...feedbackWhere,
         label: "CONFIRMED_FRAUD",
         hasConflict: false,
-        transaction: { isSandbox: false },
       },
       distinct: ["transactionId"],
       select: { transactionId: true },
     }),
     prisma.fraudFeedback.findMany({
       where: {
+        ...feedbackWhere,
         hasConflict: true,
-        transaction: { isSandbox: false },
       },
       distinct: ["transactionId"],
       select: { transactionId: true },
@@ -195,6 +208,8 @@ const dashboardSummary = async (query = {}) => {
     totalTransactions: screenedTransactions,
     totalReceivedTransactions,
     screenedTransactions,
+    realtimeScreenedTransactions,
+    legacyPhase1Transactions,
     unscreenedHistoricalTransactions,
     sandboxTransactions,
     totalVolume: hasMultipleCurrencies ? null : screenedVolumeInr,

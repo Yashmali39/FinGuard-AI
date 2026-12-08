@@ -24,7 +24,9 @@ FinGuard **never** stores raw API keys in PostgreSQL, logs, or frontend storage.
 ## Credential Lifecycle & Least Privilege
 
 - **One-Time Display:** The plaintext `rawKey` is returned once in the `POST /api/v1/integration/credentials` or `POST /api/v1/integration/credentials/:id/rotate` response and must never be persisted in browser `localStorage`.
-- **Immediate Replacement on Rotation:** Rotating an `ACTIVE` credential atomically marks the previous record `ROTATED` (`revokedAt = now()`), creates a linked successor preserving `serviceIdentity` and `scopes`, and logs `API_CREDENTIAL_ROTATED` in `AuditLog`.
+- **Immediate Replacement on Rotation (Row-Locked):** Rotating an `ACTIVE` credential acquires a `FOR UPDATE` row lock, conditionally transitions the previous record `ACTIVE -> ROTATED` (`revokedAt = now()`), creates a linked successor preserving `serviceIdentity` and `scopes`, and logs `API_CREDENTIAL_ROTATED` in `AuditLog`. Competing rotation and revocation calls cannot both succeed.
+- **In-Flight Request Policy:** Credentials are verified at request entry in `verifyServiceCredential`. Any HTTP request that has already passed entry authentication completes its current operation, while all subsequent requests or retries using the rotated or revoked key immediately receive `401 Unauthorized`.
+- **Service Identity Isolation:** Independently provisioned services receive distinct `serviceIdentity` values (enforced unique on manual entry or auto-suffixed when derived from `name`), which scope `IdempotencyRecord` keys by `(namespace, serviceIdentity, operation, idempotencyKey)` and survive credential rotation.
 - **Scopes:**
   - `SCREENING_WRITE`: `POST /api/v1/screening/evaluate`
   - `OUTCOME_WRITE`: `POST /api/v1/transactions/outcome`

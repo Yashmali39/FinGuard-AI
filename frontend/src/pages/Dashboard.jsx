@@ -89,9 +89,14 @@ export const Dashboard = () => {
       if (txRes.data.success) setRecentTransactions(txRes.data.data || []);
       if (casesRes.data.success) setRecentCases(casesRes.data.data || []);
     } catch (err) {
+      setSummary(null);
+      setRiskDistribution(null);
+      setFraudTrends([]);
+      setRecentTransactions([]);
+      setRecentCases([]);
       setError(
         err.response?.data?.message ||
-          "Failed to load risk analytics. Ensure the backend service is running."
+          "Failed to load risk analytics. Ensure the backend service is running and schema migrations are applied."
       );
     } finally {
       setLoading(false);
@@ -196,8 +201,26 @@ export const Dashboard = () => {
         />
       )}
 
-      {loading && !summary ? (
+      {loading && !summary && !error ? (
         <LoadingSkeleton rows={2} />
+      ) : error && !summary ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+          {[
+            "Screened Transactions",
+            "Screened Volume",
+            "High-Risk Flagged",
+            "Confirmed Fraud Feedback",
+            "Open Alerts & Cases",
+          ].map((label) => (
+            <MetricCard
+              key={label}
+              label={label}
+              value="—"
+              subtext="Unavailable until backend API recovers"
+              tone="neutral"
+            />
+          ))}
+        </div>
       ) : (
         <>
           {/* KPI Strip */}

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { Prisma } from "@prisma/client";
 import prisma from "../../lib/prisma.js";
 import env from "../../config/env.js";
 import ApiError from "../../utils/ApiError.js";
@@ -6,7 +7,8 @@ import ApiError from "../../utils/ApiError.js";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Acquires an exclusive, lease-backed PostgreSQL idempotency slot without holding
+ * Acquires an exclusive, lease-backed PostgreSQL idempotency slot scoped by
+ * (namespace, serviceIdentity, operation, idempotencyKey) without holding
  * a database transaction open across external ML network calls.
  */
 export const acquireIdempotencySlot = async ({
@@ -16,11 +18,15 @@ export const acquireIdempotencySlot = async ({
   operation,
   requestHash,
   externalTransactionId = null,
+  senderToken = null,
+  amount = null,
+  occurredAt = null,
   leaseMs = env.IDEMPOTENCY_LEASE_MS,
   waitMs = env.IDEMPOTENCY_WAIT_MS,
 }) => {
   const attemptToken = crypto.randomUUID();
   const leaseExpiresAt = new Date(Date.now() + leaseMs);
+  const decimalAmount = amount !== null && amount !== undefined ? new Prisma.Decimal(amount) : null;
 
   try {
     const created = await prisma.idempotencyRecord.create({
@@ -34,6 +40,9 @@ export const acquireIdempotencySlot = async ({
         attemptToken,
         leaseExpiresAt,
         externalTransactionId,
+        senderToken,
+        amount: decimalAmount,
+        occurredAt,
       },
     });
 
@@ -49,19 +58,21 @@ export const acquireIdempotencySlot = async ({
   }
 
   const deadline = Date.now() + waitMs;
+  const uniqueWhere = {
+    namespace_serviceIdentity_operation_idempotencyKey: {
+      namespace,
+      serviceIdentity,
+      operation,
+      idempotencyKey,
+    },
+  };
 
   while (true) {
     const existing = await prisma.idempotencyRecord.findUnique({
-      where: {
-        namespace_idempotencyKey: {
-          namespace,
-          idempotencyKey,
-        },
-      },
+      where: uniqueWhere,
     });
 
     if (!existing) {
-      // Edge case: record removed concurrently; try acquiring again
       return acquireIdempotencySlot({
         namespace,
         idempotencyKey,
@@ -69,6 +80,9 @@ export const acquireIdempotencySlot = async ({
         operation,
         requestHash,
         externalTransactionId,
+        senderToken,
+        amount,
+        occurredAt,
         leaseMs,
         waitMs: Math.max(0, deadline - Date.now()),
       });
@@ -110,8 +124,10 @@ export const acquireIdempotencySlot = async ({
           status: "PROCESSING",
           attemptToken: takeoverToken,
           leaseExpiresAt: newLease,
-          serviceIdentity,
-          operation,
+          externalTransactionId: externalTransactionId ?? existing.externalTransactionId,
+          senderToken: senderToken ?? existing.senderToken,
+          amount: decimalAmount ?? existing.amount,
+          occurredAt: occurredAt ?? existing.occurredAt,
         },
       });
 
@@ -123,7 +139,6 @@ export const acquireIdempotencySlot = async ({
           recoveredFromAbandoned: existing.status === "PROCESSING",
         };
       }
-      // Another worker won the takeover race; re-read on next iteration
     }
 
     if (Date.now() >= deadline) {

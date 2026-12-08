@@ -356,20 +356,9 @@ const recordPaymentOutcome = async (
 
   try {
     return await prisma.$transaction(async (tx) => {
-      const existingEvent = await tx.paymentOutcomeEvent.findUnique({
-        where: { eventId: payload.eventId },
-        include: { transaction: { select: { transactionId: true } } },
-      });
-
-      if (existingEvent) {
-        return handleExistingEventReplay(
-          existingEvent,
-          existingEvent.transaction?.transactionId || payload.externalTransactionId
-        );
-      }
-
+      // Acquire transaction row lock FIRST so concurrent identical eventIds serialize cleanly
       const lockedRows = await tx.$queryRaw`
-        SELECT id, "transactionId", "paymentOutcome", "screeningDecision", "isSandbox"
+        SELECT id, "transactionId", "paymentOutcome", "screeningDecision", "isSandbox", "ingestionSource"
         FROM "Transaction"
         WHERE "transactionId" = ${payload.externalTransactionId}
         FOR UPDATE
@@ -382,6 +371,20 @@ const recordPaymentOutcome = async (
       }
 
       const lockedTx = lockedRows[0];
+
+      // Recheck eventId AFTER acquiring transaction lock so concurrent identical requests replay cleanly
+      const existingEvent = await tx.paymentOutcomeEvent.findUnique({
+        where: { eventId: payload.eventId },
+        include: { transaction: { select: { transactionId: true } } },
+      });
+
+      if (existingEvent) {
+        return handleExistingEventReplay(
+          existingEvent,
+          existingEvent.transaction?.transactionId || payload.externalTransactionId
+        );
+      }
+
       if (lockedTx.isSandbox) {
         throw new ApiError(
           409,
@@ -390,19 +393,33 @@ const recordPaymentOutcome = async (
         );
       }
 
+      if (lockedTx.ingestionSource !== "REALTIME_SCREENING") {
+        throw new ApiError(
+          409,
+          `Transactions with ingestionSource "${lockedTx.ingestionSource}" are not eligible for external payment outcome reconciliation.`,
+          { errorCode: "INELIGIBLE_RECONCILIATION_SOURCE" }
+        );
+      }
+
       const riskAssessment = await tx.riskAssessment.findUnique({
         where: { transactionId: lockedTx.id },
         select: { id: true },
       });
 
-      if (payload.assessmentId) {
-        if (!riskAssessment || riskAssessment.id !== payload.assessmentId) {
-          throw new ApiError(
-            409,
-            "Provided assessmentId does not belong to the specified transaction.",
-            { errorCode: "ASSESSMENT_TRANSACTION_MISMATCH" }
-          );
-        }
+      if (!riskAssessment) {
+        throw new ApiError(
+          409,
+          "Transaction lacks a persisted screening RiskAssessment and cannot accept payment outcomes.",
+          { errorCode: "MISSING_RISK_ASSESSMENT" }
+        );
+      }
+
+      if (payload.assessmentId && riskAssessment.id !== payload.assessmentId) {
+        throw new ApiError(
+          409,
+          "Provided assessmentId does not belong to the specified transaction.",
+          { errorCode: "ASSESSMENT_TRANSACTION_MISMATCH" }
+        );
       }
 
       const latestEvent = await tx.paymentOutcomeEvent.findFirst({
@@ -555,20 +572,9 @@ const recordFraudFeedback = async (
 
   try {
     return await prisma.$transaction(async (tx) => {
-      const existingEvent = await tx.fraudFeedback.findUnique({
-        where: { eventId: payload.eventId },
-        include: { transaction: { select: { transactionId: true } } },
-      });
-
-      if (existingEvent) {
-        return handleExistingFeedbackReplay(
-          existingEvent,
-          existingEvent.transaction?.transactionId || payload.externalTransactionId
-        );
-      }
-
+      // Acquire transaction row lock FIRST so concurrent identical feedback eventIds replay cleanly
       const lockedRows = await tx.$queryRaw`
-        SELECT id, "transactionId", "screeningDecision", "isSandbox"
+        SELECT id, "transactionId", "screeningDecision", "isSandbox", "ingestionSource"
         FROM "Transaction"
         WHERE "transactionId" = ${payload.externalTransactionId}
         FOR UPDATE
@@ -581,11 +587,44 @@ const recordFraudFeedback = async (
       }
 
       const lockedTx = lockedRows[0];
+
+      const existingEvent = await tx.fraudFeedback.findUnique({
+        where: { eventId: payload.eventId },
+        include: { transaction: { select: { transactionId: true } } },
+      });
+
+      if (existingEvent) {
+        return handleExistingFeedbackReplay(
+          existingEvent,
+          existingEvent.transaction?.transactionId || payload.externalTransactionId
+        );
+      }
+
       if (lockedTx.isSandbox) {
         throw new ApiError(
           409,
           "External fraud feedback cannot be attached to internal sandbox playground transactions.",
           { errorCode: "SANDBOX_TRANSACTION_IMMUTABLE" }
+        );
+      }
+
+      if (lockedTx.ingestionSource !== "REALTIME_SCREENING") {
+        throw new ApiError(
+          409,
+          `Transactions with ingestionSource "${lockedTx.ingestionSource}" are not eligible for banking fraud feedback.`,
+          { errorCode: "INELIGIBLE_RECONCILIATION_SOURCE" }
+        );
+      }
+
+      const riskAssessment = await tx.riskAssessment.findUnique({
+        where: { transactionId: lockedTx.id },
+        select: { id: true },
+      });
+      if (!riskAssessment) {
+        throw new ApiError(
+          409,
+          "Transaction lacks a persisted screening RiskAssessment and cannot accept fraud feedback.",
+          { errorCode: "MISSING_RISK_ASSESSMENT" }
         );
       }
 

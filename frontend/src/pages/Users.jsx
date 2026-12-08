@@ -38,6 +38,7 @@ export const Users = () => {
         setUsers(res.data.data || []);
       }
     } catch (err) {
+      setUsers([]);
       setError(
         err.response?.data?.message || "Failed to load platform employees."
       );
@@ -206,30 +207,30 @@ export const Users = () => {
         }
       />
 
-      {error && (
+      {actionError && (
+        <ErrorState title="Status update failed" message={actionError} />
+      )}
+
+      {error ? (
         <ErrorState
           title="Could not load employees"
           message={error}
           onRetry={fetchUsers}
         />
+      ) : (
+        <DataTable
+          columns={columns}
+          rows={users}
+          loading={loading}
+          emptyState={
+            <EmptyState
+              icon={UsersIcon}
+              title="No employees registered"
+              description="Provision an analyst, manager, or admin account to get started."
+            />
+          }
+        />
       )}
-
-      {actionError && (
-        <ErrorState title="Status update failed" message={actionError} />
-      )}
-
-      <DataTable
-        columns={columns}
-        rows={users}
-        loading={loading}
-        emptyState={
-          <EmptyState
-            icon={UsersIcon}
-            title="No employees registered"
-            description="Provision an analyst, manager, or admin account to get started."
-          />
-        }
-      />
 
       {/* Create Employee Modal */}
       {showCreateModal && (

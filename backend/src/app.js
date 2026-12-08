@@ -6,6 +6,7 @@ import morgan from "morgan";
 import cookieParser from "cookie-parser";
 import errorHandler from "./middleware/errorHandler.js";
 import { requestContext } from "./middleware/requestContext.js";
+import { checkDatabaseReadiness } from "./config/schemaReadiness.js";
 
 import authRouter from "./modules/auth/auth.routes.js";
 import userRouter from "./modules/users/user.routes.js";
@@ -67,14 +68,26 @@ app.get("/", (req, res) => {
   });
 });
 
-app.get("/health", (req, res) => {
-  res.json({
-    status: "healthy",
+const readinessHandler = async (_req, res) => {
+  const dbStatus = await checkDatabaseReadiness();
+  const isReady = dbStatus.connected && dbStatus.schemaReady;
+  res.status(isReady ? 200 : 503).json({
+    status: isReady ? "healthy" : "not_ready",
+    ready: isReady,
     environment: "SANDBOX",
+    database: {
+      connected: dbStatus.connected,
+      schemaReady: dbStatus.schemaReady,
+      code: dbStatus.code,
+      message: dbStatus.message,
+    },
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });
-});
+};
+
+app.get("/health", readinessHandler);
+app.get("/health/ready", readinessHandler);
 
 // Unified API v1 Endpoints
 app.use("/api/v1/auth", authRouter);

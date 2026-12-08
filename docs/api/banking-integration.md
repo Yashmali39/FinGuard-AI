@@ -4,7 +4,7 @@
 
 - **Current Environment:** `SANDBOX` (the temporary Random Forest model in `ml/` is trained on synthetic data and is not validated for production financial decisions).
 - **Supported Currency (Phase 2):** `INR` only. Non-INR screening requests are rejected with `400 Bad Request` rather than treating foreign currencies as 1:1 with INR.
-- **Timestamp Format:** ISO-8601 UTC timestamps (e.g., `2026-12-09T10:15:00Z`).
+- **Strict Timestamp Format:** ISO-8601 timestamps **must** include an explicit UTC (`Z`) or numeric timezone offset (`±HH:MM`), e.g. `2026-12-09T10:15:00Z` or `2026-12-09T15:45:00+05:30`. Ambiguous timestamps without timezone offsets and invalid calendar dates are rejected (`400`), and accepted timestamps are normalized to UTC before fingerprinting and persistence.
 - **Hour Derivation Policy:** The ML feature `hour` (`0–23`) is derived deterministically on the server from `occurredAt` in `SCREENING_HOUR_TIMEZONE` (default `Asia/Kolkata`).
 - **Rate Limiting:** Enforced per credential identity (post-auth) and per IP (pre-auth) within a single Node.js process (`RateLimit-*` standard headers). Exceeding limits returns `429 Too Many Requests`.
 
@@ -50,11 +50,15 @@ Human operator JWTs (`POST /api/v1/auth/login`) are **not** accepted on machine-
 | `deviceId` | No | Stored as `null` when omitted (never fabricated) |
 | `ipAddress` | No | Stored as `null` when omitted |
 | `location` | No | `{ city?, state?, country? }`; stored as `null` when omitted |
-| `context` | No | `{ isForeignIp?, locationMismatch? }` |
+| `context` | No | `{ isForeignIp?: boolean \| null, locationMismatch?: boolean \| null }`. Missing/`null` values are treated as `UNKNOWN` (never `0`) and trigger `CONSERVATIVE_DEGRADED_RULES`. Caller overrides of server-derived features are rejected. |
 
-**Prohibited Fields:** `paymentOutcome`, `password`, `otp`, `cvv`, `cvc`, `cardNumber`, `pan`, `pin`, `balance`, `accountBalance`, `apiSecret`, `settlementStatus`.
+**Prohibited Fields:** `paymentOutcome`, `password`, `otp`, `cvv`, `cvc`, `cardNumber`, `pan`, `pin`, `balance`, `accountBalance`, `apiSecret`, `settlementStatus`, `context.isNewBeneficiary`.
 
-**Server-Derived Features:** `velocityLastHour`, `amountSumLastHour`, and `isNewBeneficiary` are computed server-side from non-sandbox operational history (`isSandbox = false`).
+**Server-Derived Features & Concurrency Policy:** `velocityLastHour`, `amountSumLastHour`, and `isNewBeneficiary` are computed server-side using committed `REALTIME_SCREENING` records (attempted screenings, not settled payments) within the event-time window `[occurredAt - 60m, occurredAt)`, strictly excluding `LEGACY_PHASE1`, `HISTORICAL_IMPORT`, and `SANDBOX_PLAYGROUND`. Active non-expired `PROCESSING` idempotency leases for distinct transaction IDs from the same `senderToken` are included to account for concurrent bursts without double-counting retries or holding DB locks during ML calls.
+
+**Fallback & Confidence Semantics:** When `RULES_FALLBACK_V1` or `CONSERVATIVE_DEGRADED_V1` is used, `confidence` is `null` (`confidenceAvailable: false`) instead of an uncalibrated rule probability.
+
+**Reconciliation Eligibility:** `POST /api/v1/transactions/outcome` and `POST /api/v1/transactions/feedback` are restricted strictly to `REALTIME_SCREENING` transactions with a persisted `RiskAssessment` (`isSandbox: false`). Historical imports, legacy Phase 1 rows, and sandbox playground records are rejected with `409 Conflict`.
 
 ### Example Request
 

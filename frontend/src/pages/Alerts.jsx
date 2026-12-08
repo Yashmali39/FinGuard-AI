@@ -41,6 +41,8 @@ export const Alerts = () => {
           setPagination(res.data.pagination || { page: 1, totalPages: 1, total: 0 });
         }
       } catch (err) {
+        setAlerts([]);
+        setPagination({ page: 1, totalPages: 1, total: 0 });
         setError(
           err.response?.data?.message || "Failed to load fraud alerts."
         );
@@ -141,19 +143,17 @@ export const Alerts = () => {
           </div>
 
           <span className="text-xs text-[#78716C] tabular-nums">
-            <strong className="text-[#1F1B19]">{pagination.total ?? alerts.length}</strong>{" "}
-            matching alerts
+            {error ? (
+              <span className="text-[#B91C1C] font-medium">Alert count unavailable</span>
+            ) : (
+              <>
+                <strong className="text-[#1F1B19]">{pagination.total ?? alerts.length}</strong>{" "}
+                matching alerts
+              </>
+            )}
           </span>
         </div>
       </FilterBar>
-
-      {error && (
-        <ErrorState
-          title="Could not load alerts"
-          message={error}
-          onRetry={() => fetchAlerts(pagination.page)}
-        />
-      )}
 
       {actionError && (
         <ErrorState
@@ -164,6 +164,12 @@ export const Alerts = () => {
 
       {loading ? (
         <LoadingSkeleton rows={3} />
+      ) : error ? (
+        <ErrorState
+          title="Could not load alerts"
+          message={error}
+          onRetry={() => fetchAlerts(pagination.page)}
+        />
       ) : alerts.length === 0 ? (
         <div className="bg-white border border-[#E7E2DE] rounded-xl p-8">
           <EmptyState

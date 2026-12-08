@@ -74,10 +74,13 @@ components:
         context:
           type: object
           additionalProperties: false
+          description: >
+            Optional risk context indicators. Omitting or passing null leaves the indicator
+            UNKNOWN and triggers conservative degraded rule evaluation rather than assuming false.
+            Server-derived historical features (such as isNewBeneficiary) cannot be overridden.
           properties:
-            isNewBeneficiary: { type: boolean }
-            isForeignIp: { type: boolean }
-            locationMismatch: { type: boolean }
+            isForeignIp: { type: boolean, nullable: true }
+            locationMismatch: { type: boolean, nullable: true }
     ScreeningResponse:
       type: object
       properties:
@@ -94,12 +97,17 @@ components:
             paymentOutcome: { type: string, enum: ["UNKNOWN"] }
             riskScore: { type: integer, minimum: 0, maximum: 100 }
             riskCategory: { type: string, enum: ["SAFE", "SUSPICIOUS", "FRAUD"] }
+            confidence: { type: number, nullable: true }
+            confidenceAvailable: { type: boolean }
             requiresAuth: { type: boolean }
             reasonCodes: { type: array, items: { type: string } }
             indicators: { type: array, items: { type: string } }
+            unknownRiskIndicators: { type: array, items: { type: string } }
             explanation: { type: string }
             modelVersion: { type: string }
-            evaluationSource: { type: string, enum: ["ML", "RULES_FALLBACK"] }
+            evaluationSource:
+              type: string
+              enum: ["ML", "RULES_FALLBACK", "CONSERVATIVE_DEGRADED_RULES"]
             isFallback: { type: boolean }
             isSandbox: { type: boolean }
             isReplay: { type: boolean }
