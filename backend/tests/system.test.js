@@ -1,6 +1,12 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { assertSafeTestEnvironment, assertConnectedToApprovedTestDb } from "./helpers/testDbGuard.js";
+
+assertSafeTestEnvironment();
+process.env.API_KEY_PEPPER =
+  process.env.API_KEY_PEPPER || "phase2-test-pepper-at-least-32-characters-long-1234";
+
 import app from "../src/app.js";
 import prisma from "../src/lib/prisma.js";
 import env from "../src/config/env.js";
@@ -10,6 +16,7 @@ let server;
 let baseUrl;
 let adminToken;
 let analystToken;
+let serviceApiKey;
 
 const makeRequest = async (path, options = {}) => {
   const url = `${baseUrl}${path}`;
@@ -23,8 +30,10 @@ const makeRequest = async (path, options = {}) => {
   return { status: res.status, ok: res.ok, data };
 };
 
-describe("FinGuard AI — Phase 1 Decoupled Fraud Platform Verification Suite", () => {
+describe("FinGuard AI — Phase 1 Regression & Decoupled Fraud Platform Verification", () => {
   before(async () => {
+    await assertConnectedToApprovedTestDb(prisma);
+
     await new Promise((resolve) => {
       server = http.createServer(app);
       server.listen(0, "127.0.0.1", () => {
@@ -34,6 +43,22 @@ describe("FinGuard AI — Phase 1 Decoupled Fraud Platform Verification Suite", 
       });
     });
 
+    const bcrypt = (await import("bcrypt")).default;
+    const adminHash = await bcrypt.hash(env.DEFAULT_ADMIN_PASSWORD, 10);
+    await prisma.user.upsert({
+      where: { email: env.DEFAULT_ADMIN_EMAIL },
+      update: { password: adminHash, isActive: true, role: "ADMIN" },
+      create: {
+        userId: "EMP0001",
+        name: "System Administrator",
+        email: env.DEFAULT_ADMIN_EMAIL,
+        password: adminHash,
+        role: "ADMIN",
+        department: "FRAUD_INVESTIGATION",
+        isActive: true,
+      },
+    });
+
     const adminRes = await makeRequest("/api/v1/auth/login", {
       method: "POST",
       body: { email: env.DEFAULT_ADMIN_EMAIL, password: env.DEFAULT_ADMIN_PASSWORD },
@@ -41,7 +66,6 @@ describe("FinGuard AI — Phase 1 Decoupled Fraud Platform Verification Suite", 
     assert.equal(adminRes.status, 200, "Admin login should succeed");
     adminToken = adminRes.data.data.token;
 
-    const bcrypt = (await import("bcrypt")).default;
     const analystHash = await bcrypt.hash("Analyst@123", 10);
     await prisma.user.upsert({
       where: { email: "rahul@finguard.ai" },
@@ -63,6 +87,30 @@ describe("FinGuard AI — Phase 1 Decoupled Fraud Platform Verification Suite", 
     });
     assert.equal(analystRes.status, 200, "Analyst login should succeed");
     analystToken = analystRes.data.data.token;
+
+    // Ensure singleton BankConfig is enabled for regression screening tests
+    await makeRequest("/api/v1/integration/config", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        bankName: "Regression Test Bank",
+        bankCode: "REGTEST",
+        technicalContactName: "Regression Admin",
+        technicalContactEmail: "reg@bank.example",
+        isEnabled: true,
+      },
+    });
+
+    const credRes = await makeRequest("/api/v1/integration/credentials", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        name: "Regression Screening Service",
+        scopes: ["SCREENING_WRITE", "OUTCOME_WRITE", "FEEDBACK_WRITE"],
+      },
+    });
+    assert.equal(credRes.status, 201);
+    serviceApiKey = credRes.data.data.rawKey;
   });
 
   after(async () => {
@@ -110,7 +158,7 @@ describe("FinGuard AI — Phase 1 Decoupled Fraud Platform Verification Suite", 
 
     const unauthScreening = await makeRequest("/api/v1/screening/evaluate", {
       method: "POST",
-      body: { senderAccountNumber: "EXT-1", receiverAccountNumber: "EXT-2", amount: 500 },
+      body: { externalTransactionId: "EXT-1", amount: 500 },
     });
     assert.equal(unauthScreening.status, 401);
 
@@ -154,16 +202,19 @@ describe("FinGuard AI — Phase 1 Decoupled Fraud Platform Verification Suite", 
     const unique = Date.now();
     const res = await makeRequest("/api/v1/screening/evaluate", {
       method: "POST",
-      headers: { Authorization: `Bearer ${analystToken}` },
+      headers: {
+        Authorization: `Bearer ${serviceApiKey}`,
+        "Idempotency-Key": `reg-app-${unique}`,
+      },
       body: {
-        transactionId: `TXN_APP_${unique}`,
-        referenceNumber: `REF_APP_${unique}`,
-        senderAccountNumber: `EXT-SENDER-${unique}`,
-        receiverAccountNumber: `EXT-RECV-${unique}`,
-        amount: 1250,
+        externalTransactionId: `TXN_APP_${unique}`,
+        senderToken: `EXT-SENDER-${unique}`,
+        receiverToken: `EXT-RECV-${unique}`,
+        amount: "1250.00",
+        currency: "INR",
         transactionType: "UPI",
-        hour: 14,
-        isNewBeneficiary: 0,
+        occurredAt: "2026-12-08T08:30:00Z", // 14:00 IST
+        deviceType: "Mobile",
       },
     });
 
@@ -190,18 +241,20 @@ describe("FinGuard AI — Phase 1 Decoupled Fraud Platform Verification Suite", 
     const unique = Date.now();
     const res = await makeRequest("/api/v1/screening/evaluate", {
       method: "POST",
-      headers: { Authorization: `Bearer ${analystToken}` },
+      headers: {
+        Authorization: `Bearer ${serviceApiKey}`,
+        "Idempotency-Key": `reg-step-${unique}`,
+      },
       body: {
-        transactionId: `TXN_STEP_${unique}`,
-        referenceNumber: `REF_STEP_${unique}`,
-        senderAccountNumber: `EXT-STEP-S-${unique}`,
-        receiverAccountNumber: `EXT-STEP-R-${unique}`,
-        amount: 50000,
+        externalTransactionId: `TXN_STEP_${unique}`,
+        senderToken: `EXT-STEP-S-${unique}`,
+        receiverToken: `EXT-STEP-R-${unique}`,
+        amount: "50000.00",
+        currency: "INR",
         transactionType: "IMPS",
+        occurredAt: "2026-12-07T20:30:00Z", // 02:00 IST
         deviceType: "Desktop",
-        isNewBeneficiary: 1,
-        locationMismatch: 1,
-        hour: 2,
+        context: { locationMismatch: true },
       },
     });
 
@@ -224,17 +277,20 @@ describe("FinGuard AI — Phase 1 Decoupled Fraud Platform Verification Suite", 
     const unique = Date.now();
     const res = await makeRequest("/api/v1/screening/evaluate", {
       method: "POST",
-      headers: { Authorization: `Bearer ${analystToken}` },
+      headers: {
+        Authorization: `Bearer ${serviceApiKey}`,
+        "Idempotency-Key": `reg-dec-${unique}`,
+      },
       body: {
-        transactionId: `TXN_DEC_${unique}`,
-        referenceNumber: `REF_DEC_${unique}`,
-        senderAccountNumber: `EXT-DEC-S-${unique}`,
-        receiverAccountNumber: `EXT-MULE-${unique}`,
-        amount: 600000,
+        externalTransactionId: `TXN_DEC_${unique}`,
+        senderToken: `EXT-DEC-S-${unique}`,
+        receiverToken: `EXT-MULE-${unique}`,
+        amount: "600000.00",
+        currency: "INR",
         transactionType: "RTGS",
-        isForeignIp: 1,
-        isNewBeneficiary: 1,
-        locationMismatch: 1,
+        occurredAt: "2026-12-08T10:00:00Z",
+        deviceType: "Desktop",
+        context: { isForeignIp: true, locationMismatch: true },
       },
     });
 
@@ -258,34 +314,41 @@ describe("FinGuard AI — Phase 1 Decoupled Fraud Platform Verification Suite", 
   it("9. Screening idempotency prevents duplicate evaluation and duplicate records", async () => {
     const unique = Date.now();
     const payload = {
-      transactionId: `IDEMP_TXN_${unique}`,
-      referenceNumber: `IDEMP_REF_${unique}`,
-      senderAccountNumber: "EXT-IDEMP-1",
-      receiverAccountNumber: "EXT-IDEMP-2",
-      amount: 1200,
+      externalTransactionId: `IDEMP_TXN_${unique}`,
+      senderToken: "EXT-IDEMP-1",
+      receiverToken: "EXT-IDEMP-2",
+      amount: "1200.00",
+      currency: "INR",
       transactionType: "UPI",
+      occurredAt: "2026-12-08T11:00:00Z",
+      deviceType: "Mobile",
+    };
+
+    const headers = {
+      Authorization: `Bearer ${serviceApiKey}`,
+      "Idempotency-Key": `reg-idemp-${unique}`,
     };
 
     const first = await makeRequest("/api/v1/screening/evaluate", {
       method: "POST",
-      headers: { Authorization: `Bearer ${analystToken}` },
+      headers,
       body: payload,
     });
     assert.equal(first.status, 200);
 
     const second = await makeRequest("/api/v1/screening/evaluate", {
       method: "POST",
-      headers: { Authorization: `Bearer ${analystToken}` },
+      headers,
       body: payload,
     });
     assert.equal(second.status, 200);
-    assert.equal(second.data.data.isDuplicate, true);
-    assert.equal(second.data.data.transactionId, payload.transactionId);
+    assert.equal(second.data.data.isReplay, true);
+    assert.equal(second.data.data.externalTransactionId, payload.externalTransactionId);
   });
 
   it("10. Investigation case notes, case updates, and alert updates remain functional", async () => {
     const openCase = await prisma.fraudCase.findFirst({
-      where: { status: "OPEN" },
+      where: { status: "OPEN", alert: { transaction: { isSandbox: false } } },
       include: { alert: true },
     });
     assert.ok(openCase, "At least one open case should exist");
@@ -296,7 +359,10 @@ describe("FinGuard AI — Phase 1 Decoupled Fraud Platform Verification Suite", 
       body: { content: "Verified with external institution; confirmed unauthorized." },
     });
     assert.equal(noteRes.status, 201);
-    assert.equal(noteRes.data.data.content, "Verified with external institution; confirmed unauthorized.");
+    assert.equal(
+      noteRes.data.data.content,
+      "Verified with external institution; confirmed unauthorized."
+    );
 
     const updateRes = await makeRequest(`/api/v1/cases/${openCase.id}`, {
       method: "PATCH",
@@ -332,18 +398,31 @@ describe("FinGuard AI — Phase 1 Decoupled Fraud Platform Verification Suite", 
   });
 
   it("12. Dashboard and Reports APIs remain functional", async () => {
-    const [summaryRes, distRes, trendsRes, repSummaryRes, repTypeRes, repAnalystRes] = await Promise.all([
-      makeRequest("/api/v1/dashboard/summary", { headers: { Authorization: `Bearer ${analystToken}` } }),
-      makeRequest("/api/v1/dashboard/risk-distribution", { headers: { Authorization: `Bearer ${analystToken}` } }),
-      makeRequest("/api/v1/dashboard/fraud-trends", { headers: { Authorization: `Bearer ${analystToken}` } }),
-      makeRequest("/api/v1/reports/summary", { headers: { Authorization: `Bearer ${analystToken}` } }),
-      makeRequest("/api/v1/reports/fraud-by-type", { headers: { Authorization: `Bearer ${analystToken}` } }),
-      makeRequest("/api/v1/reports/analyst-workload", { headers: { Authorization: `Bearer ${analystToken}` } }),
-    ]);
+    const [summaryRes, distRes, trendsRes, repSummaryRes, repTypeRes, repAnalystRes] =
+      await Promise.all([
+        makeRequest("/api/v1/dashboard/summary", {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+        makeRequest("/api/v1/dashboard/risk-distribution", {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+        makeRequest("/api/v1/dashboard/fraud-trends", {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+        makeRequest("/api/v1/reports/summary", {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+        makeRequest("/api/v1/reports/fraud-by-type", {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+        makeRequest("/api/v1/reports/analyst-workload", {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+      ]);
 
     assert.equal(summaryRes.status, 200);
-    assert.ok(summaryRes.data.data.totalTransactions > 0);
-    assert.ok(summaryRes.data.data.totalVolume > 0);
+    assert.ok(summaryRes.data.data.screenedTransactions > 0);
+    assert.ok(summaryRes.data.data.screenedVolumeInr > 0);
     assert.equal(distRes.status, 200);
     assert.equal(trendsRes.status, 200);
     assert.equal(repSummaryRes.status, 200);

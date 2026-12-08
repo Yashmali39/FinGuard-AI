@@ -1,0 +1,184 @@
+# FinGuard AI — Banking Integration API Guide (v1)
+
+## Environment & Scope Constraints
+
+- **Current Environment:** `SANDBOX` (the temporary Random Forest model in `ml/` is trained on synthetic data and is not validated for production financial decisions).
+- **Supported Currency (Phase 2):** `INR` only. Non-INR screening requests are rejected with `400 Bad Request` rather than treating foreign currencies as 1:1 with INR.
+- **Timestamp Format:** ISO-8601 UTC timestamps (e.g., `2026-12-09T10:15:00Z`).
+- **Hour Derivation Policy:** The ML feature `hour` (`0–23`) is derived deterministically on the server from `occurredAt` in `SCREENING_HOUR_TIMEZONE` (default `Asia/Kolkata`).
+- **Rate Limiting:** Enforced per credential identity (post-auth) and per IP (pre-auth) within a single Node.js process (`RateLimit-*` standard headers). Exceeding limits returns `429 Too Many Requests`.
+
+---
+
+## Authentication
+
+External banking backend requests must authenticate with a scoped service credential:
+
+```http
+Authorization: Bearer fg_test_<8-char-key-id>_<64-char-secret>
+```
+
+Human operator JWTs (`POST /api/v1/auth/login`) are **not** accepted on machine-to-machine integration endpoints, and service credentials cannot access human administrative or investigation routes.
+
+---
+
+## 1. Real-Time Transaction Screening
+
+**Endpoint:** `POST /api/v1/screening/evaluate`
+
+**Required Scope:** `SCREENING_WRITE`
+
+**Integration Gate:** Requires `BankConfig.isEnabled === true`
+
+**Required Headers:**
+- `Authorization: Bearer <SERVICE_API_KEY>`
+- `Idempotency-Key: <unique-stable-request-id>` (4–128 chars `[A-Za-z0-9._:-]`)
+- `Content-Type: application/json`
+
+### Request Schema Mapping
+
+| External Field | Required | Persistence / Usage |
+| :--- | :--- | :--- |
+| `externalTransactionId` | Yes | Stored in `Transaction.transactionId` (cannot start with `SBX-`) |
+| `amount` | Yes | Positive decimal (`<= 1,000,000,000`, max 2 decimals) stored as `Prisma.Decimal` |
+| `currency` | Default `INR` | Must be `INR` in Phase 2 |
+| `transactionType` | Yes | `UPI \| IMPS \| NEFT \| RTGS \| CARD` |
+| `senderToken` | Yes | Tokenized sender identifier stored in `Transaction.senderAccountNumber` |
+| `receiverToken` | Yes | Tokenized receiver identifier stored in `Transaction.receiverAccountNumber` |
+| `occurredAt` | Yes | ISO-8601 timestamp; drives deterministic ML `hour` |
+| `deviceType` | Yes | `Mobile \| Desktop \| Tablet` (explicitly validated for ML model compatibility) |
+| `deviceId` | No | Stored as `null` when omitted (never fabricated) |
+| `ipAddress` | No | Stored as `null` when omitted |
+| `location` | No | `{ city?, state?, country? }`; stored as `null` when omitted |
+| `context` | No | `{ isForeignIp?, locationMismatch? }` |
+
+**Prohibited Fields:** `paymentOutcome`, `password`, `otp`, `cvv`, `cvc`, `cardNumber`, `pan`, `pin`, `balance`, `accountBalance`, `apiSecret`, `settlementStatus`.
+
+**Server-Derived Features:** `velocityLastHour`, `amountSumLastHour`, and `isNewBeneficiary` are computed server-side from non-sandbox operational history (`isSandbox = false`).
+
+### Example Request
+
+```bash
+curl -X POST "http://localhost:3000/api/v1/screening/evaluate" \
+  -H "Authorization: Bearer fg_test_a1b2c3d4_<secret>" \
+  -H "Idempotency-Key: idem-upi-10001" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "externalTransactionId": "BANK-TXN-10001",
+    "amount": "50000.00",
+    "currency": "INR",
+    "transactionType": "UPI",
+    "senderToken": "CUSTOMER-101",
+    "receiverToken": "BENEFICIARY-202",
+    "occurredAt": "2026-12-09T10:15:00Z",
+    "deviceType": "Mobile",
+    "location": { "city": "Mumbai", "state": "Maharashtra", "country": "IN" },
+    "context": { "isForeignIp": false, "locationMismatch": false }
+  }'
+```
+
+### Example Response (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Transaction screened successfully",
+  "data": {
+    "assessmentId": "cm...",
+    "externalTransactionId": "BANK-TXN-10001",
+    "referenceNumber": "REF-...",
+    "status": "SCREENED",
+    "decision": "APPROVE",
+    "screeningDecision": "APPROVE",
+    "paymentOutcome": "UNKNOWN",
+    "riskScore": 14,
+    "riskCategory": "SAFE",
+    "requiresAuth": false,
+    "reasonCodes": [],
+    "indicators": [],
+    "explanation": "Transaction behavior conforms to legitimate historical patterns.",
+    "modelVersion": "banking_fraud_v1.0",
+    "evaluationSource": "ML",
+    "isFallback": false,
+    "isSandbox": false,
+    "isReplay": false,
+    "evaluatedAt": "2026-12-09T10:15:01.020Z",
+    "processingTimeMs": 48
+  }
+}
+```
+
+### Idempotency & Retry Guidance
+
+- **Identical Retry (same `Idempotency-Key` & equivalent payload):** Returns `200 OK` with `isReplay: true` and the original committed assessment without creating duplicate transactions, alerts, or cases.
+- **Conflicting Retry (same `Idempotency-Key` with different payload):** Returns `409 Conflict` (`IDEMPOTENCY_PAYLOAD_CONFLICT`).
+- **Repeated `externalTransactionId` with different key:** Replays cleanly if payload matches; returns `409 Conflict` if payload differs or if the existing record is a legacy record lacking a request fingerprint.
+- **In-Flight Collision / Lease Expiry:** If an identical request is actively in progress beyond the bounded wait window, returns `409 Conflict` with `Retry-After: 1` (`retryable: true`). Abandoned `PROCESSING` leases expire after `IDEMPOTENCY_LEASE_MS` (default 30s) and allow safe takeover without permitting stale attempts to commit.
+- **Degraded ML Behavior:** If the Python ML service is unreachable or times out (`ML_REQUEST_TIMEOUT_MS`, default 2s), FinGuard evaluates `RULES_FALLBACK_V1` (`evaluationSource: "RULES_FALLBACK"`, `isFallback: true`). If no valid assessment can be produced, FinGuard returns `503 Service Unavailable`. The integrating banking backend remains responsible for its own contingency policy when FinGuard is unreachable.
+
+---
+
+## 2. Payment Outcome Reconciliation
+
+**Endpoint:** `POST /api/v1/transactions/outcome`
+
+**Required Scope:** `OUTCOME_WRITE`
+
+**Availability:** Remains available even while screening integration is paused (`BankConfig.isEnabled === false`) so previously screened transactions can be reconciled.
+
+### Allowed Transitions
+
+- `UNKNOWN` -> `PENDING | SETTLED | CANCELLED | DECLINED`
+- `PENDING` -> `SETTLED | CANCELLED | DECLINED`
+- Terminal states (`SETTLED`, `CANCELLED`, `DECLINED`) reject conflicting transitions with `409 Conflict`.
+- Stale events (`occurredAt` earlier than the latest recorded `PaymentOutcomeEvent`) return `409 Conflict`.
+- Duplicate `eventId` with identical payload replays idempotently (`200 OK`); different payload returns `409 Conflict`.
+- If `SETTLED` is reported after FinGuard recommended `DECLINE` (or `DECLINED` after `APPROVE`), FinGuard preserves the actual reported bank outcome and records `discrepancyFlag: true` for investigation.
+
+```bash
+curl -X POST "http://localhost:3000/api/v1/transactions/outcome" \
+  -H "Authorization: Bearer fg_test_a1b2c3d4_<secret>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "eventId": "OUTCOME-10001",
+    "externalTransactionId": "BANK-TXN-10001",
+    "assessmentId": "cm...",
+    "paymentOutcome": "SETTLED",
+    "occurredAt": "2026-12-09T10:15:06Z"
+  }'
+```
+
+---
+
+## 3. Verified Fraud Feedback
+
+**Endpoint:** `POST /api/v1/transactions/feedback`
+
+**Required Scope:** `FEEDBACK_WRITE`
+
+**Labels:** `CONFIRMED_FRAUD | CONFIRMED_LEGITIMATE | INCONCLUSIVE`
+
+- Never overwrites the original `RiskAssessment` or `screeningDecision`.
+- Duplicate `eventId` with identical payload replays idempotently (`200 OK`); differing payload returns `409 Conflict`.
+- **Conflict Policy (`PRESERVE_EVIDENCE_FLAG_CONFLICT`):** If a conflicting label is reported for the same transaction, all `FraudFeedback` evidence rows are preserved and flagged `hasConflict: true` (`adjudicationRequired: true`) for Phase 4 adjudication rather than silently overwriting prior verified labels.
+
+```bash
+curl -X POST "http://localhost:3000/api/v1/transactions/feedback" \
+  -H "Authorization: Bearer fg_test_a1b2c3d4_<secret>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "eventId": "FEEDBACK-10001",
+    "externalTransactionId": "BANK-TXN-10001",
+    "label": "CONFIRMED_FRAUD",
+    "reason": "Customer confirmed unauthorized transaction via dispute workflow",
+    "occurredAt": "2026-12-09T12:00:00Z"
+  }'
+```
+
+---
+
+## Backward Compatibility Notes (Phase 1 -> Phase 2)
+
+- `POST /api/v1/screening/evaluate` now requires a scoped service API credential (`SCREENING_WRITE`) and `Idempotency-Key` header instead of a human JWT.
+- Internal browser playground screening for `ADMIN` users has moved to `POST /api/v1/screening/sandbox/evaluate` (human JWT, isolated under `isSandbox = true`).
+- `POST /api/v1/transactions` and `POST /api/v1/transactions/upload` are strictly historical import endpoints (`ADMIN` / `MANAGER` only) and no longer accept `status`, `screeningDecision`, or `paymentOutcome`.

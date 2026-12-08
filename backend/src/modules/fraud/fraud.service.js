@@ -1,6 +1,8 @@
 import env from "../../config/env.js";
+import ApiError from "../../utils/ApiError.js";
 
-const ML_SERVICE_URL = process.env.ML_SERVICE_URL || "http://127.0.0.1:5001";
+const VALID_DECISIONS = new Set(["APPROVE", "STEP_UP", "DECLINE"]);
+const VALID_PREDICTIONS = new Set(["SAFE", "SUSPICIOUS", "FRAUD"]);
 
 /**
  * Fallback rule-based fraud scoring engine.
@@ -9,21 +11,32 @@ const ML_SERVICE_URL = process.env.ML_SERVICE_URL || "http://127.0.0.1:5001";
  */
 export const scoreWithFallbackRules = (features) => {
   const amount = Number(features.amount || 0);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new ApiError(
+      503,
+      "Unable to evaluate transaction fraud risk due to invalid evaluation features.",
+      { errorCode: "EVALUATION_FEATURES_INVALID" }
+    );
+  }
+
   const velocity = Number(features.velocityLastHour || 0);
-  const hour = Number(features.hour ?? new Date().getHours());
+  const hour = Number(features.hour ?? 12);
   const isNewBeneficiary = Number(features.isNewBeneficiary || 0);
   const isForeignIp = Number(features.isForeignIp || 0);
   const locationMismatch = Number(features.locationMismatch || 0);
 
   const indicators = [];
+  const reasonCodes = [];
   let score = 5; // Base legitimate risk baseline
 
   // 1. Transaction Velocity
   if (velocity >= 5) {
     score += 45;
+    reasonCodes.push("HIGH_TRANSACTION_VELOCITY");
     indicators.push(`Severe transaction velocity: ${velocity} transactions in past 60 minutes`);
   } else if (velocity >= 3) {
     score += 25;
+    reasonCodes.push("ELEVATED_TRANSACTION_VELOCITY");
     indicators.push(`Elevated transaction velocity: ${velocity} transactions in past 60 minutes`);
   } else if (velocity >= 1) {
     score += 10;
@@ -32,17 +45,21 @@ export const scoreWithFallbackRules = (features) => {
   // 2. Amount Magnitude & Beneficiary Risk
   if (amount >= 500000) {
     score += 50;
+    reasonCodes.push("CRITICAL_AMOUNT");
     indicators.push(`Critical transaction value exceeding ₹500,000 (Amount: ₹${amount.toLocaleString("en-IN")})`);
   } else if (amount >= 150000) {
     score += 30;
+    reasonCodes.push("UNUSUAL_AMOUNT");
     indicators.push(`High transaction value (Amount: ₹${amount.toLocaleString("en-IN")})`);
   }
 
   if (amount >= 75000 && isNewBeneficiary === 1) {
     score += 30;
+    reasonCodes.push("LARGE_NEW_BENEFICIARY_TRANSFER");
     indicators.push(`Large payment to newly added beneficiary: ₹${amount.toLocaleString("en-IN")}`);
   } else if (isNewBeneficiary === 1) {
     score += 12;
+    reasonCodes.push("NEW_BENEFICIARY");
     indicators.push("Payment to first-time beneficiary account");
   }
 
@@ -50,6 +67,7 @@ export const scoreWithFallbackRules = (features) => {
   if (hour >= 1 && hour <= 5) {
     if (amount > 20000) {
       score += 25;
+      reasonCodes.push("ODD_HOURS_HIGH_VALUE");
       indicators.push(`High-value transaction during unusual midnight hours (${hour}:00 AM)`);
     } else {
       score += 10;
@@ -59,11 +77,13 @@ export const scoreWithFallbackRules = (features) => {
   // 4. IP & Geolocation
   if (isForeignIp === 1) {
     score += 35;
+    reasonCodes.push("FOREIGN_IP_RISK");
     indicators.push("Transaction initiated from foreign IP or anonymizing proxy");
   }
 
   if (locationMismatch === 1) {
     score += 20;
+    reasonCodes.push("LOCATION_MISMATCH");
     indicators.push("Location mismatch between account registration and device location");
   }
 
@@ -83,9 +103,10 @@ export const scoreWithFallbackRules = (features) => {
     prediction = "SAFE";
   }
 
-  const explanation = indicators.length > 0
-    ? indicators.join("; ")
-    : "Transaction parameters conform to legitimate historical banking patterns.";
+  const explanation =
+    indicators.length > 0
+      ? indicators.join("; ")
+      : "Transaction parameters conform to legitimate historical banking patterns.";
 
   return {
     success: true,
@@ -94,7 +115,9 @@ export const scoreWithFallbackRules = (features) => {
     prediction,
     decision,
     modelVersion: "RULES_FALLBACK_V1",
+    evaluationSource: "RULES_FALLBACK",
     confidence: 0.85,
+    reasonCodes,
     indicators,
     explanation,
     isFallback: true,
@@ -102,17 +125,48 @@ export const scoreWithFallbackRules = (features) => {
   };
 };
 
+const isValidMlResult = (mlResult) => {
+  return (
+    mlResult &&
+    mlResult.success === true &&
+    typeof mlResult.riskScore === "number" &&
+    Number.isFinite(mlResult.riskScore) &&
+    mlResult.riskScore >= 0 &&
+    mlResult.riskScore <= 100 &&
+    VALID_DECISIONS.has(mlResult.decision) &&
+    VALID_PREDICTIONS.has(mlResult.prediction)
+  );
+};
+
+const deriveReasonCodesFromIndicators = (indicators = [], criticalRule = false) => {
+  const codes = new Set();
+  for (const text of indicators) {
+    const lower = String(text).toLowerCase();
+    if (lower.includes("velocity")) codes.add("HIGH_TRANSACTION_VELOCITY");
+    if (lower.includes("large transaction") || lower.includes("high-value")) {
+      codes.add("UNUSUAL_AMOUNT");
+    }
+    if (lower.includes("beneficiary")) codes.add("NEW_BENEFICIARY");
+    if (lower.includes("odd-hours")) codes.add("ODD_HOURS_HIGH_VALUE");
+    if (lower.includes("foreign ip")) codes.add("FOREIGN_IP_RISK");
+    if (lower.includes("location mismatch")) codes.add("LOCATION_MISMATCH");
+  }
+  if (criticalRule) codes.add("CRITICAL_RISK_RULE");
+  return Array.from(codes);
+};
+
 /**
  * Main fraud screening entrypoint.
  * Attempts to contact the Python ML microservice first.
- * If unreachable or fails, seamlessly falls back to the transparent rule engine.
+ * If unreachable or invalid, engages the transparent fallback rules engine.
  */
-export const evaluateTransactionFraud = async (features) => {
+export const evaluateTransactionFraud = async (features, options = {}) => {
+  const { allowFallback = true, mlServiceUrl = env.ML_SERVICE_URL } = options;
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 2000); // 2-second timeout
+  const timeoutId = setTimeout(() => controller.abort(), env.ML_REQUEST_TIMEOUT_MS);
 
   try {
-    const response = await fetch(`${ML_SERVICE_URL}/predict`, {
+    const response = await fetch(`${mlServiceUrl}/predict`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(features),
@@ -122,18 +176,39 @@ export const evaluateTransactionFraud = async (features) => {
 
     if (response.ok) {
       const mlResult = await response.json();
-      return {
-        ...mlResult,
-        isFallback: false,
-      };
+      if (isValidMlResult(mlResult)) {
+        return {
+          ...mlResult,
+          evaluationSource: "ML",
+          isFallback: false,
+          reasonCodes: deriveReasonCodesFromIndicators(
+            mlResult.indicators,
+            mlResult.criticalRuleTriggered
+          ),
+        };
+      }
+      console.warn(
+        "[FinGuard ML Bridge] ML service returned malformed prediction payload."
+      );
     } else {
-      console.warn(`[FinGuard ML Bridge] ML service returned status ${response.status}. Engaging fallback engine.`);
+      console.warn(
+        `[FinGuard ML Bridge] ML service returned status ${response.status}.`
+      );
     }
   } catch (err) {
     clearTimeout(timeoutId);
-    console.info(`[FinGuard ML Bridge] Python ML service unreachable (${err.message}). Engaging fallback rules engine.`);
+    console.info(
+      `[FinGuard ML Bridge] Python ML service unreachable (${err.message}).`
+    );
   }
 
-  // Safely execute fallback policy
+  if (!allowFallback) {
+    throw new ApiError(
+      503,
+      "ML inference service is unavailable and fallback scoring is disabled for this request.",
+      { errorCode: "ML_SERVICE_UNAVAILABLE", retryable: true }
+    );
+  }
+
   return scoreWithFallbackRules(features);
 };

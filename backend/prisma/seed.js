@@ -241,6 +241,9 @@ async function main() {
           status: item.status,
           screeningDecision: item.screeningDecision,
           paymentOutcome: item.paymentOutcome,
+          ingestionSource: "LEGACY_PHASE1",
+          isSandbox: false,
+          occurredAt: item.createdAt,
           createdAt: item.createdAt,
         },
       });
@@ -252,6 +255,8 @@ async function main() {
           prediction: item.risk.prediction,
           confidence: item.risk.confidence,
           modelVersion: item.risk.modelVersion,
+          evaluationSource:
+            item.risk.modelVersion === "RULES_FALLBACK_V1" ? "RULES_FALLBACK" : "ML",
           explanation: item.risk.explanation,
           evaluatedAt: item.createdAt,
         },

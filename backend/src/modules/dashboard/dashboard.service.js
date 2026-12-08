@@ -22,14 +22,35 @@ const buildDateFilter = ({ startDate, endDate } = {}) => {
 
 const dashboardSummary = async (query = {}) => {
   const createdAtRange = buildDateFilter(query);
-  const txWhere = createdAtRange ? { createdAt: createdAtRange } : {};
-  const riskWhere = createdAtRange ? { transaction: { createdAt: createdAtRange } } : {};
-  const alertWhere = createdAtRange ? { createdAt: createdAtRange } : {};
-  const caseWhere = createdAtRange ? { openedAt: createdAtRange } : {};
+  const operationalTxWhere = {
+    isSandbox: false,
+    ...(createdAtRange ? { createdAt: createdAtRange } : {}),
+  };
+  const screenedTxWhere = {
+    ...operationalTxWhere,
+    riskAssessment: { isNot: null },
+  };
+  const riskWhere = {
+    transaction: operationalTxWhere,
+  };
+  const alertWhere = {
+    transaction: { isSandbox: false },
+    ...(createdAtRange ? { createdAt: createdAtRange } : {}),
+  };
+  const caseWhere = {
+    alert: { transaction: { isSandbox: false } },
+    ...(createdAtRange ? { openedAt: createdAtRange } : {}),
+  };
+
+  const now = new Date();
+  const twentyFourHoursAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
   const [
-    totalTransactions,
-    volumeAggregate,
+    totalReceivedTransactions,
+    screenedTransactions,
+    unscreenedHistoricalTransactions,
+    sandboxTransactions,
+    volumeByCurrencyRows,
     fraudTransactions,
     suspiciousTransactions,
     safeTransactions,
@@ -37,11 +58,34 @@ const dashboardSummary = async (query = {}) => {
     resolvedCases,
     openAlerts,
     totalAlerts,
+    outcomeGroups,
+    confirmedFraudRows,
+    conflictedFeedbackRows,
+    bankConfig,
+    activeCredentialsCount,
+    recentIntegrationRequests,
+    recentIntegrationFailures,
   ] = await Promise.all([
-    prisma.transaction.count({ where: txWhere }),
-    prisma.transaction.aggregate({
-      where: txWhere,
+    prisma.transaction.count({ where: operationalTxWhere }),
+    prisma.transaction.count({ where: screenedTxWhere }),
+    prisma.transaction.count({
+      where: {
+        ...operationalTxWhere,
+        ingestionSource: "HISTORICAL_IMPORT",
+        riskAssessment: null,
+      },
+    }),
+    prisma.transaction.count({
+      where: {
+        isSandbox: true,
+        ...(createdAtRange ? { createdAt: createdAtRange } : {}),
+      },
+    }),
+    prisma.transaction.groupBy({
+      by: ["currency"],
+      where: screenedTxWhere,
       _sum: { amount: true },
+      _count: { _all: true },
     }),
     prisma.riskAssessment.count({
       where: { ...riskWhere, prediction: "FRAUD" },
@@ -68,31 +112,127 @@ const dashboardSummary = async (query = {}) => {
       where: { ...alertWhere, status: "OPEN" },
     }),
     prisma.alert.count({ where: alertWhere }),
+    prisma.transaction.groupBy({
+      by: ["paymentOutcome"],
+      where: operationalTxWhere,
+      _count: { _all: true },
+    }),
+    prisma.fraudFeedback.findMany({
+      where: {
+        label: "CONFIRMED_FRAUD",
+        hasConflict: false,
+        transaction: { isSandbox: false },
+      },
+      distinct: ["transactionId"],
+      select: { transactionId: true },
+    }),
+    prisma.fraudFeedback.findMany({
+      where: {
+        hasConflict: true,
+        transaction: { isSandbox: false },
+      },
+      distinct: ["transactionId"],
+      select: { transactionId: true },
+    }),
+    prisma.bankConfig.findUnique({
+      where: { singletonKey: "DEFAULT" },
+      select: {
+        bankName: true,
+        bankCode: true,
+        environment: true,
+        isEnabled: true,
+        updatedAt: true,
+      },
+    }),
+    prisma.apiCredential.count({
+      where: {
+        status: "ACTIVE",
+        revokedAt: null,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
+    }),
+    prisma.integrationRequestLog.count({
+      where: { createdAt: { gte: twentyFourHoursAgo } },
+    }),
+    prisma.integrationRequestLog.count({
+      where: {
+        createdAt: { gte: twentyFourHoursAgo },
+        httpStatus: { gte: 400 },
+      },
+    }),
   ]);
 
-  const totalVolume = Number(volumeAggregate._sum?.amount || 0);
-  const fraudRate =
-    totalTransactions > 0
-      ? Number(((fraudTransactions / totalTransactions) * 100).toFixed(2))
+  const volumeByCurrency = volumeByCurrencyRows.map((row) => ({
+    currency: row.currency,
+    amount: Number(new Prisma.Decimal(row._sum?.amount || 0).toFixed(2)),
+    count: row._count._all,
+  }));
+
+  const inrEntry = volumeByCurrency.find((v) => v.currency === "INR");
+  const hasMultipleCurrencies = volumeByCurrency.length > 1;
+  // Never combine different currencies into one un-converted total
+  const screenedVolumeInr = inrEntry ? inrEntry.amount : 0;
+
+  const paymentOutcomes = {
+    UNKNOWN: 0,
+    PENDING: 0,
+    SETTLED: 0,
+    CANCELLED: 0,
+    DECLINED: 0,
+  };
+  for (const row of outcomeGroups) {
+    if (row.paymentOutcome in paymentOutcomes) {
+      paymentOutcomes[row.paymentOutcome] = row._count._all;
+    }
+  }
+
+  const highRiskRate =
+    screenedTransactions > 0
+      ? Number(((fraudTransactions / screenedTransactions) * 100).toFixed(2))
       : 0;
 
   return {
-    totalTransactions,
-    totalVolume,
+    totalTransactions: screenedTransactions,
+    totalReceivedTransactions,
+    screenedTransactions,
+    unscreenedHistoricalTransactions,
+    sandboxTransactions,
+    totalVolume: hasMultipleCurrencies ? null : screenedVolumeInr,
+    screenedVolumeInr,
+    hasMultipleCurrencies,
+    volumeByCurrency,
     fraudTransactions,
+    highRiskTransactions: fraudTransactions,
     suspiciousTransactions,
     safeTransactions,
+    confirmedFraudFeedbackCount: confirmedFraudRows.length,
+    conflictedFeedbackCount: conflictedFeedbackRows.length,
+    paymentOutcomes,
     pendingCases,
     resolvedCases,
     openAlerts,
     totalAlerts,
-    fraudRate,
+    fraudRate: highRiskRate,
+    highRiskRate,
+    integration: {
+      configured: Boolean(bankConfig),
+      bankName: bankConfig?.bankName || null,
+      bankCode: bankConfig?.bankCode || null,
+      environment: bankConfig?.environment || "SANDBOX",
+      isEnabled: Boolean(bankConfig?.isEnabled),
+      activeCredentialsCount,
+      recentRequests24h: recentIntegrationRequests,
+      recentFailures24h: recentIntegrationFailures,
+    },
   };
 };
 
 const fraudTrends = async (query = {}) => {
   const createdAtRange = buildDateFilter(query);
-  const conditions = [Prisma.sql`r.prediction = 'FRAUD'`];
+  const conditions = [
+    Prisma.sql`r.prediction = 'FRAUD'`,
+    Prisma.sql`t."isSandbox" = false`,
+  ];
 
   if (createdAtRange?.gte) {
     conditions.push(Prisma.sql`t."createdAt" >= ${createdAtRange.gte}`);
@@ -103,7 +243,7 @@ const fraudTrends = async (query = {}) => {
 
   const whereSql = Prisma.sql`WHERE ${Prisma.join(conditions, " AND ")}`;
 
-  const rawTrends = await prisma.$queryRaw`
+  return prisma.$queryRaw`
     SELECT
       TO_CHAR(DATE(t."createdAt"), 'YYYY-MM-DD') AS date,
       COUNT(*)::int AS "fraudCount",
@@ -115,27 +255,32 @@ const fraudTrends = async (query = {}) => {
     GROUP BY DATE(t."createdAt")
     ORDER BY DATE(t."createdAt") ASC;
   `;
-
-  return rawTrends;
 };
 
 const riskDistribution = async (query = {}) => {
   const createdAtRange = buildDateFilter(query);
-  const txFilter = createdAtRange ? { transaction: { createdAt: createdAtRange } } : {};
+  const operationalTxFilter = {
+    isSandbox: false,
+    ...(createdAtRange ? { createdAt: createdAtRange } : {}),
+  };
+  const assessmentFilter = { transaction: operationalTxFilter };
 
   const [lowRisk, mediumRisk, highRisk, decisionCounts] = await Promise.all([
     prisma.riskAssessment.count({
-      where: { ...txFilter, riskScore: { lte: 30 } },
+      where: { ...assessmentFilter, riskScore: { lte: 30 } },
     }),
     prisma.riskAssessment.count({
-      where: { ...txFilter, riskScore: { gte: 31, lte: 70 } },
+      where: { ...assessmentFilter, riskScore: { gte: 31, lte: 70 } },
     }),
     prisma.riskAssessment.count({
-      where: { ...txFilter, riskScore: { gte: 71 } },
+      where: { ...assessmentFilter, riskScore: { gte: 71 } },
     }),
     prisma.transaction.groupBy({
       by: ["screeningDecision"],
-      where: createdAtRange ? { createdAt: createdAtRange } : {},
+      where: {
+        ...operationalTxFilter,
+        riskAssessment: { isNot: null },
+      },
       _count: { _all: true },
     }),
   ]);
@@ -155,8 +300,4 @@ const riskDistribution = async (query = {}) => {
   };
 };
 
-export {
-  dashboardSummary,
-  fraudTrends,
-  riskDistribution,
-};
+export { dashboardSummary, fraudTrends, riskDistribution };

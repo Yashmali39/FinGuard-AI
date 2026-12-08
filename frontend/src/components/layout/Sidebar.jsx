@@ -12,6 +12,11 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   CloseIcon,
+  BuildingBankIcon,
+  KeyIcon,
+  TerminalIcon,
+  ActivityLogIcon,
+  ClipboardAuditIcon,
 } from "../ui/Icons";
 
 export const Sidebar = ({
@@ -54,7 +59,14 @@ export const Sidebar = ({
   if (user?.role === "ADMIN") {
     navGroups.push({
       label: "Administration",
-      items: [{ name: "Employees", path: "/users", icon: UsersIcon }],
+      items: [
+        { name: "Bank Integration", path: "/integration/bank", icon: BuildingBankIcon },
+        { name: "API Credentials", path: "/integration/credentials", icon: KeyIcon },
+        { name: "API Playground", path: "/integration/playground", icon: TerminalIcon },
+        { name: "Integration Logs", path: "/integration/logs", icon: ActivityLogIcon },
+        { name: "Audit Logs", path: "/audit-logs", icon: ClipboardAuditIcon },
+        { name: "Employees", path: "/users", icon: UsersIcon },
+      ],
     });
   }
 

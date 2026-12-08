@@ -5,6 +5,7 @@ import helmet from "helmet";
 import morgan from "morgan";
 import cookieParser from "cookie-parser";
 import errorHandler from "./middleware/errorHandler.js";
+import { requestContext } from "./middleware/requestContext.js";
 
 import authRouter from "./modules/auth/auth.routes.js";
 import userRouter from "./modules/users/user.routes.js";
@@ -14,28 +15,41 @@ import screeningRouter from "./modules/screening/screening.routes.js";
 import alertRouter from "./modules/alerts/alert.routes.js";
 import investigationRouter from "./modules/investigation/investigation.routes.js";
 import reportRouter from "./modules/reports/report.routes.js";
+import integrationRouter from "./modules/integration/integration.routes.js";
+import auditRouter from "./modules/audit/audit.routes.js";
 
 const app = express();
+
+// Correlation ID and request timing context
+app.use(requestContext);
 
 // Body Parser with safe size limits
 app.use(express.json({ limit: "2mb" }));
 app.use(express.urlencoded({ extended: true, limit: "2mb" }));
 
-// Dynamic CORS handling: supports CLIENT_URL, local Vite development, and tools
+// Strict configurable CORS (no permissive fallback)
+// Requests without an Origin header (e.g., server-to-server API callers) are allowed
+// and remain protected by route-level service credential or JWT authentication.
+const allowedOriginsSet = new Set(env.ALLOWED_ORIGINS);
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (
-        !origin ||
-        origin.startsWith("http://localhost:") ||
-        origin.startsWith("http://127.0.0.1:") ||
-        origin === env.CLIENT_URL
-      ) {
+      if (!origin) {
         return callback(null, true);
       }
-      return callback(null, true); // Dev-permissive fallback
+      if (allowedOriginsSet.has(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error("CORS policy violation: Origin not allowed"));
     },
     credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "Idempotency-Key",
+      "X-Correlation-Id",
+    ],
   })
 );
 
@@ -49,12 +63,14 @@ app.get("/", (req, res) => {
     success: true,
     message: "FinGuard AI Fraud Screening & Investigation Platform Running",
     version: "v1",
+    environment: "SANDBOX",
   });
 });
 
 app.get("/health", (req, res) => {
   res.json({
     status: "healthy",
+    environment: "SANDBOX",
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });
@@ -69,6 +85,8 @@ app.use("/api/v1/screening", screeningRouter);
 app.use("/api/v1/alerts", alertRouter);
 app.use("/api/v1/cases", investigationRouter);
 app.use("/api/v1/reports", reportRouter);
+app.use("/api/v1/integration", integrationRouter);
+app.use("/api/v1/audit-logs", auditRouter);
 
 // Backward Compatibility Aliases for Legacy Client Integrations
 app.use("/api/auth", authRouter);

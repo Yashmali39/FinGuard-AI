@@ -2,10 +2,13 @@ import prisma from "../../lib/prisma.js";
 import ApiError from "../../utils/ApiError.js";
 
 export const getAllCases = async (query = {}) => {
-  const { status, priority, assignedToId, page = 1, limit = 20 } = query;
+  const { status, priority, assignedToId, page = 1, limit = 20, includeSandbox = "false" } = query;
   const skip = (Number(page) - 1) * Number(limit);
 
   const where = {};
+  if (includeSandbox !== "true") {
+    where.alert = { transaction: { isSandbox: false } };
+  }
   if (status) where.status = status;
   if (priority) where.priority = priority;
   if (assignedToId) where.assignedToId = assignedToId;
