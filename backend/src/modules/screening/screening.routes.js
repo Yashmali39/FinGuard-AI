@@ -1,13 +1,23 @@
 import express from "express";
-import { evaluateScreening, verifyOtp } from "./screening.controller.js";
+import { evaluateScreening } from "./screening.controller.js";
+import verifyToken from "../../middleware/verifyToken.js";
+import authorize from "../../middleware/authorize.js";
+import { validateRequest } from "../../middleware/validateRequest.js";
+import { evaluateScreeningSchema } from "./screening.validation.js";
 
 const router = express.Router();
 
 /**
- * Public/Banking Integration Screening Gateway
- * Serves as the high-throughput screening intermediary for banking platforms.
+ * Authenticated Transaction Screening Endpoint (Phase 1 Sandbox Access)
+ * Evaluates inbound transaction payloads independently of any banking system.
+ * External service-to-service API credentials will be introduced in Phase 2.
  */
-router.post("/evaluate", evaluateScreening);
-router.post("/verify-otp", verifyOtp);
+router.post(
+  "/evaluate",
+  verifyToken,
+  authorize("ADMIN", "MANAGER", "ANALYST"),
+  validateRequest(evaluateScreeningSchema),
+  evaluateScreening
+);
 
 export default router;

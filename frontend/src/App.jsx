@@ -1,7 +1,7 @@
-import React from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
-import { AuthProvider, useAuth } from "./context/AuthContext";
-import { Navbar } from "./components/Navbar";
+import { AuthProvider } from "./context/AuthContext";
+import { useAuth } from "./context/useAuth";
+import { AppLayout } from "./components/layout/AppLayout";
 import { Login } from "./pages/Login";
 import { Dashboard } from "./pages/Dashboard";
 import { Transactions } from "./pages/Transactions";
@@ -9,17 +9,20 @@ import { Alerts } from "./pages/Alerts";
 import { Cases } from "./pages/Cases";
 import { Users } from "./pages/Users";
 import { Reports } from "./pages/Reports";
-import { BankDashboard } from "./pages/bank/BankDashboard";
-import "./App.css";
+import { ShieldCheckIcon } from "./components/ui/Icons";
 
-// Protected Route Guard for Analyst Portal
 const ProtectedRoute = ({ children, requiredRole }) => {
   const { isAuthenticated, user, loading } = useAuth();
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-950 flex items-center justify-center text-slate-400">
-        <p className="text-sm">Verifying session...</p>
+      <div className="min-h-screen bg-[#F7F5F3] flex items-center justify-center px-4">
+        <div className="flex flex-col items-center gap-3 text-[#78716C]">
+          <div className="w-10 h-10 rounded-xl bg-[#620902] text-white flex items-center justify-center animate-pulse">
+            <ShieldCheckIcon className="w-5 h-5" />
+          </div>
+          <p className="text-sm font-medium">Verifying FinGuard AI session...</p>
+        </div>
       </div>
     );
   }
@@ -32,78 +35,67 @@ const ProtectedRoute = ({ children, requiredRole }) => {
     return <Navigate to="/" replace />;
   }
 
-  return children;
+  return <AppLayout>{children}</AppLayout>;
 };
 
 function App() {
   return (
     <AuthProvider>
       <BrowserRouter>
-        <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
-          <Navbar />
-          <main className="flex-1">
-            <Routes>
-              {/* Public Banking Simulator */}
-              <Route path="/bank" element={<BankDashboard />} />
+        <Routes>
+          <Route path="/login" element={<Login />} />
 
-              {/* Public Auth */}
-              <Route path="/login" element={<Login />} />
+          <Route
+            path="/"
+            element={
+              <ProtectedRoute>
+                <Dashboard />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/transactions"
+            element={
+              <ProtectedRoute>
+                <Transactions />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/alerts"
+            element={
+              <ProtectedRoute>
+                <Alerts />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/cases"
+            element={
+              <ProtectedRoute>
+                <Cases />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/reports"
+            element={
+              <ProtectedRoute>
+                <Reports />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/users"
+            element={
+              <ProtectedRoute requiredRole="ADMIN">
+                <Users />
+              </ProtectedRoute>
+            }
+          />
 
-              {/* Protected Analyst Portal Routes */}
-              <Route
-                path="/"
-                element={
-                  <ProtectedRoute>
-                    <Dashboard />
-                  </ProtectedRoute>
-                }
-              />
-              <Route
-                path="/transactions"
-                element={
-                  <ProtectedRoute>
-                    <Transactions />
-                  </ProtectedRoute>
-                }
-              />
-              <Route
-                path="/alerts"
-                element={
-                  <ProtectedRoute>
-                    <Alerts />
-                  </ProtectedRoute>
-                }
-              />
-              <Route
-                path="/cases"
-                element={
-                  <ProtectedRoute>
-                    <Cases />
-                  </ProtectedRoute>
-                }
-              />
-              <Route
-                path="/reports"
-                element={
-                  <ProtectedRoute>
-                    <Reports />
-                  </ProtectedRoute>
-                }
-              />
-              <Route
-                path="/users"
-                element={
-                  <ProtectedRoute requiredRole="ADMIN">
-                    <Users />
-                  </ProtectedRoute>
-                }
-              />
-
-              {/* Fallback */}
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </main>
-        </div>
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
       </BrowserRouter>
     </AuthProvider>
   );

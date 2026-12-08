@@ -14,7 +14,7 @@ const saveTransaction = asyncHandler(async (req, res) => {
 });
 
 const getAllTransactions = asyncHandler(async (req, res) => {
-    const result = await transactionService.getAllTransactions(req.query);
+    const result = await transactionService.getAllTransactions(req.validatedQuery || req.query);
 
     res.status(200).json({
         success: true,

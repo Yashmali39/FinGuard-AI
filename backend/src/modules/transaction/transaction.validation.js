@@ -77,9 +77,18 @@ export const createTransactionSchema = z.object({
     .default("India"),
 
   status: z
-    .enum(["PENDING", "OTP_REQUIRED", "UNDER_REVIEW", "COMPLETED", "REJECTED"])
+    .enum(["PENDING", "SCREENED", "UNDER_REVIEW", "COMPLETED", "REJECTED"])
     .optional()
     .default("PENDING"),
+
+  screeningDecision: z
+    .enum(["APPROVE", "STEP_UP", "DECLINE"])
+    .optional(),
+
+  paymentOutcome: z
+    .enum(["UNKNOWN", "PENDING", "SETTLED", "CANCELLED", "DECLINED"])
+    .optional()
+    .default("UNKNOWN"),
 });
 
 export const transactionQuerySchema = z.object({
@@ -91,7 +100,16 @@ export const transactionQuerySchema = z.object({
   order: z.enum(["asc", "desc"]).default("desc"),
   search: z.string().trim().optional(),
   status: z
-    .enum(["PENDING", "OTP_REQUIRED", "UNDER_REVIEW", "COMPLETED", "REJECTED"])
+    .enum(["PENDING", "SCREENED", "UNDER_REVIEW", "COMPLETED", "REJECTED"])
+    .optional(),
+  screeningDecision: z
+    .enum(["APPROVE", "STEP_UP", "DECLINE"])
+    .optional(),
+  paymentOutcome: z
+    .enum(["UNKNOWN", "PENDING", "SETTLED", "CANCELLED", "DECLINED"])
+    .optional(),
+  riskCategory: z
+    .enum(["SAFE", "SUSPICIOUS", "FRAUD"])
     .optional(),
   transactionType: z
     .enum(["UPI", "IMPS", "NEFT", "RTGS", "CARD"])
@@ -99,4 +117,6 @@ export const transactionQuerySchema = z.object({
   currency: z.string().trim().optional(),
   minAmount: z.coerce.number().positive().optional(),
   maxAmount: z.coerce.number().positive().optional(),
+  startDate: z.string().trim().optional(),
+  endDate: z.string().trim().optional(),
 });
