@@ -37,6 +37,8 @@ export const Transactions = () => {
   const [riskFilter, setRiskFilter] = useState("");
   const [decisionFilter, setDecisionFilter] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
+  const [sourceFilter, setSourceFilter] = useState("");
+  const [includeSandbox, setIncludeSandbox] = useState(false);
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [loading, setLoading] = useState(true);
@@ -62,6 +64,8 @@ export const Transactions = () => {
         if (riskFilter) params.riskCategory = riskFilter;
         if (decisionFilter) params.screeningDecision = decisionFilter;
         if (typeFilter) params.transactionType = typeFilter;
+        if (sourceFilter) params.ingestionSource = sourceFilter;
+        if (includeSandbox) params.includeSandbox = "true";
         if (startDate) params.startDate = startDate;
         if (endDate) params.endDate = endDate;
 
@@ -71,6 +75,8 @@ export const Transactions = () => {
           setPagination(res.data.pagination || { page: 1, totalPages: 1, total: 0 });
         }
       } catch (err) {
+        setTransactions([]);
+        setPagination({ page: 1, totalPages: 1, total: 0 });
         setError(
           err.response?.data?.message || "Failed to load monitored transactions."
         );
@@ -78,7 +84,7 @@ export const Transactions = () => {
         setLoading(false);
       }
     },
-    [search, statusFilter, riskFilter, decisionFilter, typeFilter, startDate, endDate]
+    [search, statusFilter, riskFilter, decisionFilter, typeFilter, sourceFilter, includeSandbox, startDate, endDate]
   );
 
   useEffect(() => {
@@ -113,13 +119,36 @@ export const Transactions = () => {
     setRiskFilter("");
     setDecisionFilter("");
     setTypeFilter("");
+    setSourceFilter("");
+    setIncludeSandbox(false);
     setStartDate("");
     setEndDate("");
   };
 
   const hasActiveFilters = Boolean(
-    search || statusFilter || riskFilter || decisionFilter || typeFilter || startDate || endDate
+    search ||
+      statusFilter ||
+      riskFilter ||
+      decisionFilter ||
+      typeFilter ||
+      sourceFilter ||
+      includeSandbox ||
+      startDate ||
+      endDate
   );
+
+  const openTransactionDetail = async (tx) => {
+    setRevealAccounts(false);
+    setSelectedTx(tx);
+    try {
+      const res = await api.get(`/transactions/${tx.id}`);
+      if (res.data.success && res.data.data) {
+        setSelectedTx(res.data.data);
+      }
+    } catch {
+      // Keep list row snapshot if detail fetch fails
+    }
+  };
 
   const handleFileUpload = async (e) => {
     e.preventDefault();
@@ -213,6 +242,20 @@ export const Transactions = () => {
       render: (tx) => <StatusBadge value={tx.paymentOutcome || "UNKNOWN"} />,
     },
     {
+      key: "source",
+      header: "Source",
+      render: (tx) => {
+        const shortLabels = {
+          REALTIME_SCREENING: "Realtime",
+          HISTORICAL_IMPORT: "Historical",
+          SANDBOX_PLAYGROUND: "Sandbox",
+          LEGACY_PHASE1: "Legacy P1",
+        };
+        const src = tx.ingestionSource || "LEGACY_PHASE1";
+        return <StatusBadge value={src} label={shortLabels[src] || src} />;
+      },
+    },
+    {
       key: "timestamp",
       header: "Timestamp",
       render: (tx) => (
@@ -234,10 +277,7 @@ export const Transactions = () => {
       render: (tx) => (
         <button
           type="button"
-          onClick={() => {
-            setRevealAccounts(false);
-            setSelectedTx(tx);
-          }}
+          onClick={() => openTransactionDetail(tx)}
           className="px-2.5 py-1.5 rounded-lg bg-[#FAF8F6] hover:bg-[#F3EFEA] border border-[#E7E2DE] text-xs font-medium text-[#620902] transition-colors"
         >
           Details
@@ -358,6 +398,32 @@ export const Transactions = () => {
             <option value="CARD">Card</option>
           </select>
 
+          <label htmlFor="tx-source-filter" className="sr-only">
+            Filter by ingestion source
+          </label>
+          <select
+            id="tx-source-filter"
+            value={sourceFilter}
+            onChange={(e) => setSourceFilter(e.target.value)}
+            className="px-3 py-2 bg-[#FAF8F6] border border-[#E7E2DE] rounded-lg text-xs text-[#1F1B19] focus:bg-white focus:border-[#620902] focus:outline-none"
+          >
+            <option value="">All Operational Sources</option>
+            <option value="REALTIME_SCREENING">Real-Time Screening</option>
+            <option value="HISTORICAL_IMPORT">Historical Import</option>
+            <option value="LEGACY_PHASE1">Legacy Phase 1</option>
+            <option value="SANDBOX_PLAYGROUND">Sandbox Playground</option>
+          </select>
+
+          <label className="inline-flex items-center gap-1.5 px-2.5 py-2 bg-[#FAF8F6] border border-[#E7E2DE] rounded-lg text-xs text-[#57534E] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeSandbox}
+              onChange={(e) => setIncludeSandbox(e.target.checked)}
+              className="accent-[#620902]"
+            />
+            <span>Include Sandbox</span>
+          </label>
+
           <div className="flex items-center gap-1.5">
             <label htmlFor="tx-start-date" className="sr-only">
               Start date
@@ -394,46 +460,46 @@ export const Transactions = () => {
         </div>
       </FilterBar>
 
-      {error && (
+      {error ? (
         <ErrorState
           title="Could not load transactions"
           message={error}
           onRetry={() => fetchTransactions(pagination.page)}
         />
+      ) : (
+        <DataTable
+          columns={columns}
+          rows={transactions}
+          loading={loading}
+          emptyState={
+            <EmptyState
+              icon={TransactionsIcon}
+              title="No matching transactions"
+              description="Adjust your search query or filters to inspect other monitored transactions."
+              action={
+                hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={handleResetFilters}
+                    className="px-3 py-1.5 bg-white border border-[#E7E2DE] rounded-lg text-xs font-medium text-[#1F1B19] hover:bg-[#FAF8F6]"
+                  >
+                    Clear filters
+                  </button>
+                )
+              }
+            />
+          }
+          footer={
+            <Pagination
+              page={pagination.page}
+              totalPages={pagination.totalPages}
+              total={pagination.total}
+              itemCount={transactions.length}
+              onPageChange={(nextPage) => fetchTransactions(nextPage)}
+            />
+          }
+        />
       )}
-
-      <DataTable
-        columns={columns}
-        rows={transactions}
-        loading={loading}
-        emptyState={
-          <EmptyState
-            icon={TransactionsIcon}
-            title="No matching transactions"
-            description="Adjust your search query or filters to inspect other monitored transactions."
-            action={
-              hasActiveFilters && (
-                <button
-                  type="button"
-                  onClick={handleResetFilters}
-                  className="px-3 py-1.5 bg-white border border-[#E7E2DE] rounded-lg text-xs font-medium text-[#1F1B19] hover:bg-[#FAF8F6]"
-                >
-                  Clear filters
-                </button>
-              )
-            }
-          />
-        }
-        footer={
-          <Pagination
-            page={pagination.page}
-            totalPages={pagination.totalPages}
-            total={pagination.total}
-            itemCount={transactions.length}
-            onPageChange={(nextPage) => fetchTransactions(nextPage)}
-          />
-        }
-      />
 
       {/* Transaction Detail Modal */}
       {selectedTx && (
@@ -544,18 +610,27 @@ export const Transactions = () => {
               <div>
                 <span className="text-[#78716C] block mb-0.5">Origin Location</span>
                 <span className="text-[#1F1B19]">
-                  {selectedTx.city}, {selectedTx.country}
+                  {[selectedTx.city, selectedTx.state, selectedTx.country]
+                    .filter(Boolean)
+                    .join(", ") || "Not provided"}
                 </span>
               </div>
               <div>
                 <span className="text-[#78716C] block mb-0.5">IP Address</span>
-                <span className="font-mono text-[#1F1B19]">{selectedTx.ipAddress}</span>
+                <span className="font-mono text-[#1F1B19]">
+                  {selectedTx.ipAddress || "Not provided"}
+                </span>
               </div>
               <div className="col-span-2">
                 <span className="text-[#78716C] block mb-0.5">Device Profile</span>
                 <span className="text-[#1F1B19]">
-                  {selectedTx.deviceType} ({selectedTx.deviceId})
+                  {selectedTx.deviceType || "Not provided"}
+                  {selectedTx.deviceId ? ` (${selectedTx.deviceId})` : ""}
                 </span>
+              </div>
+              <div>
+                <span className="text-[#78716C] block mb-0.5">Ingestion Source</span>
+                <StatusBadge value={selectedTx.ingestionSource || "LEGACY_PHASE1"} />
               </div>
             </div>
 
@@ -585,7 +660,10 @@ export const Transactions = () => {
                     <span>
                       Confidence:{" "}
                       <strong className="text-[#1F1B19] tabular-nums">
-                        {(selectedTx.riskAssessment.confidence * 100).toFixed(1)}%
+                        {selectedTx.riskAssessment.confidence !== null &&
+                        selectedTx.riskAssessment.confidence !== undefined
+                          ? `${(selectedTx.riskAssessment.confidence * 100).toFixed(1)}%`
+                          : "Unavailable (Deterministic rules)"}
                       </strong>
                     </span>
                     <span>
@@ -615,10 +693,72 @@ export const Transactions = () => {
                 </div>
               ) : (
                 <p className="text-xs text-[#78716C]">
-                  No risk assessment recorded for this transaction (batch-ingested record).
+                  No risk assessment recorded for this transaction (historical import).
                 </p>
               )}
             </div>
+
+            {/* Payment Outcome History */}
+            {selectedTx.outcomeEvents?.length > 0 && (
+              <div className="border border-[#E7E2DE] rounded-xl p-4 space-y-2 text-xs">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#78716C]">
+                  Payment Outcome History
+                </h3>
+                <div className="space-y-2">
+                  {selectedTx.outcomeEvents.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="p-2.5 rounded-lg bg-[#FAF8F6] border border-[#E7E2DE] flex items-center justify-between gap-2"
+                    >
+                      <div>
+                        <span className="font-mono font-medium text-[#1F1B19]">
+                          {ev.previousOutcome} &rarr; {ev.reportedOutcome}
+                        </span>
+                        <span className="block text-[11px] text-[#78716C]">
+                          Event {ev.eventId} &middot; {formatDateTime(ev.occurredAt)}
+                        </span>
+                        {ev.discrepancyFlag && (
+                          <span className="block text-[11px] text-[#B91C1C] font-medium mt-0.5">
+                            Discrepancy: {ev.discrepancyNote}
+                          </span>
+                        )}
+                      </div>
+                      <StatusBadge value={ev.reportedOutcome} />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Verified Fraud Feedback */}
+            {selectedTx.fraudFeedbacks?.length > 0 && (
+              <div className="border border-[#E7E2DE] rounded-xl p-4 space-y-2 text-xs">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#78716C]">
+                  Verified Fraud Feedback
+                </h3>
+                <div className="space-y-2">
+                  {selectedTx.fraudFeedbacks.map((fb) => (
+                    <div
+                      key={fb.id}
+                      className="p-2.5 rounded-lg bg-[#FAF8F6] border border-[#E7E2DE] space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <StatusBadge value={fb.label} />
+                        <span className="text-[11px] text-[#78716C]">
+                          {formatDateTime(fb.occurredAt)}
+                        </span>
+                      </div>
+                      <p className="text-[#57534E]">{fb.reason}</p>
+                      {fb.hasConflict && (
+                        <p className="text-[11px] text-[#B45309] font-medium">
+                          Conflict flagged: {fb.conflictNote}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="flex justify-end pt-2 border-t border-[#E7E2DE]">
               <button
@@ -706,16 +846,21 @@ export const Transactions = () => {
                     className="block w-full text-xs text-[#57534E] file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border file:border-[#E7E2DE] file:text-xs file:font-semibold file:bg-white file:text-[#1F1B19] hover:file:bg-[#F3EFEA]"
                   />
                   <p className="text-[11px] text-[#78716C] mt-3 leading-relaxed">
-                    Required columns: <code className="text-[#1F1B19]">transactionId</code>,{" "}
+                    Historical CSV rows are stored as <code className="text-[#1F1B19]">HISTORICAL_IMPORT</code>{" "}
+                    (<code className="text-[#1F1B19]">PENDING</code>, unscreened). Required columns:{" "}
+                    <code className="text-[#1F1B19]">transactionId</code>,{" "}
                     <code className="text-[#1F1B19]">referenceNumber</code>,{" "}
                     <code className="text-[#1F1B19]">senderAccountNumber</code>,{" "}
                     <code className="text-[#1F1B19]">receiverAccountNumber</code>,{" "}
                     <code className="text-[#1F1B19]">amount</code>,{" "}
+                    <code className="text-[#1F1B19]">transactionType</code>. Optional:{" "}
                     <code className="text-[#1F1B19]">currency</code>,{" "}
-                    <code className="text-[#1F1B19]">transactionType</code>,{" "}
                     <code className="text-[#1F1B19]">deviceId</code>,{" "}
                     <code className="text-[#1F1B19]">deviceType</code>,{" "}
-                    <code className="text-[#1F1B19]">ipAddress</code>.
+                    <code className="text-[#1F1B19]">ipAddress</code>,{" "}
+                    <code className="text-[#1F1B19]">city</code>,{" "}
+                    <code className="text-[#1F1B19]">state</code>,{" "}
+                    <code className="text-[#1F1B19]">country</code>.
                   </p>
                 </div>
 

@@ -89,9 +89,14 @@ export const Dashboard = () => {
       if (txRes.data.success) setRecentTransactions(txRes.data.data || []);
       if (casesRes.data.success) setRecentCases(casesRes.data.data || []);
     } catch (err) {
+      setSummary(null);
+      setRiskDistribution(null);
+      setFraudTrends([]);
+      setRecentTransactions([]);
+      setRecentCases([]);
       setError(
         err.response?.data?.message ||
-          "Failed to load risk analytics. Ensure the backend service is running."
+          "Failed to load risk analytics. Ensure the backend service is running and schema migrations are applied."
       );
     } finally {
       setLoading(false);
@@ -196,16 +201,34 @@ export const Dashboard = () => {
         />
       )}
 
-      {loading && !summary ? (
+      {loading && !summary && !error ? (
         <LoadingSkeleton rows={2} />
+      ) : error && !summary ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+          {[
+            "Screened Transactions",
+            "Screened Volume",
+            "High-Risk Flagged",
+            "Confirmed Fraud Feedback",
+            "Open Alerts & Cases",
+          ].map((label) => (
+            <MetricCard
+              key={label}
+              label={label}
+              value="—"
+              subtext="Unavailable until backend API recovers"
+              tone="neutral"
+            />
+          ))}
+        </div>
       ) : (
         <>
           {/* KPI Strip */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
             <MetricCard
-              label="Transactions Screened"
-              value={(summary?.totalTransactions ?? 0).toLocaleString("en-IN")}
-              subtext="Total inbound screening records"
+              label="Screened Transactions"
+              value={(summary?.screenedTransactions ?? 0).toLocaleString("en-IN")}
+              subtext={`${(summary?.totalReceivedTransactions ?? 0).toLocaleString("en-IN")} received · ${(summary?.unscreenedHistoricalTransactions ?? 0).toLocaleString("en-IN")} unscreened`}
               icon={TransactionsIcon}
               tone="primary"
               to="/transactions"
@@ -213,36 +236,113 @@ export const Dashboard = () => {
             />
             <MetricCard
               label="Screened Volume"
-              value={formatCompactCurrency(summary?.totalVolume ?? 0)}
-              subtext={formatCurrency(summary?.totalVolume ?? 0)}
+              value={
+                summary?.hasMultipleCurrencies
+                  ? "Multi-Currency"
+                  : formatCompactCurrency(summary?.screenedVolumeInr ?? 0)
+              }
+              subtext={
+                summary?.hasMultipleCurrencies
+                  ? (summary?.volumeByCurrency || [])
+                      .map((v) => `${v.currency} ${v.amount.toLocaleString("en-IN")}`)
+                      .join(" · ")
+                  : formatCurrency(summary?.screenedVolumeInr ?? 0)
+              }
               icon={ReportsIcon}
               tone="neutral"
             />
             <MetricCard
               label="High-Risk Flagged"
               value={(summary?.fraudTransactions ?? 0).toLocaleString("en-IN")}
-              subtext={`${summary?.fraudRate ?? 0}% classified high risk`}
+              subtext={`${summary?.highRiskRate ?? 0}% of screened (predicted risk)`}
               icon={ShieldCheckIcon}
               tone="danger"
             />
             <MetricCard
-              label="Open Fraud Alerts"
-              value={(summary?.openAlerts ?? 0).toLocaleString("en-IN")}
-              subtext={`${summary?.totalAlerts ?? 0} total alerts logged`}
+              label="Confirmed Fraud Feedback"
+              value={(summary?.confirmedFraudFeedbackCount ?? 0).toLocaleString("en-IN")}
+              subtext={
+                summary?.conflictedFeedbackCount > 0
+                  ? `${summary.conflictedFeedbackCount} conflicted pending review`
+                  : "Verified by external bank feedback"
+              }
               icon={AlertTriangleIcon}
               tone="warning"
-              to="/alerts"
-              linkLabel="Triage alerts"
             />
             <MetricCard
-              label="Open Investigations"
-              value={(summary?.pendingCases ?? 0).toLocaleString("en-IN")}
-              subtext={`${summary?.resolvedCases ?? 0} resolved cases`}
+              label="Open Alerts & Cases"
+              value={(summary?.openAlerts ?? 0).toLocaleString("en-IN")}
+              subtext={`${summary?.pendingCases ?? 0} open cases · ${summary?.totalAlerts ?? 0} total alerts`}
               icon={CaseFolderIcon}
               tone="neutral"
               to="/cases"
               linkLabel="Open case queue"
             />
+          </div>
+
+          {/* Integration & Payment Reconciliation Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white border border-[#E7E2DE] rounded-xl p-4 shadow-[0_1px_2px_rgba(31,27,25,0.04)] flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[#78716C]">Bank Integration</span>
+                <StatusBadge
+                  value={
+                    summary?.integration?.configured
+                      ? summary.integration.isEnabled
+                        ? "ACTIVE"
+                        : "DEACTIVATED"
+                      : "UNKNOWN"
+                  }
+                  label={
+                    summary?.integration?.configured
+                      ? summary.integration.isEnabled
+                        ? "Active"
+                        : "Paused"
+                      : "Unconfigured"
+                  }
+                />
+              </div>
+              <div className="text-xs text-[#1F1B19] font-semibold truncate">
+                {summary?.integration?.bankName
+                  ? `${summary.integration.bankName} (${summary.integration.bankCode})`
+                  : "Single-bank config pending"}
+              </div>
+              <div className="text-[11px] text-[#78716C]">
+                Environment: {summary?.integration?.environment || "SANDBOX"}
+              </div>
+            </div>
+
+            <div className="bg-white border border-[#E7E2DE] rounded-xl p-4 shadow-[0_1px_2px_rgba(31,27,25,0.04)] flex flex-col justify-between gap-2">
+              <span className="text-xs font-medium text-[#78716C]">Active API Credentials</span>
+              <div className="text-xl font-semibold text-[#1F1B19] tabular-nums">
+                {(summary?.integration?.activeCredentialsCount ?? 0).toLocaleString("en-IN")}
+              </div>
+              <div className="text-[11px] text-[#78716C]">
+                Scoped service keys currently enabled
+              </div>
+            </div>
+
+            <div className="bg-white border border-[#E7E2DE] rounded-xl p-4 shadow-[0_1px_2px_rgba(31,27,25,0.04)] flex flex-col justify-between gap-2">
+              <span className="text-xs font-medium text-[#78716C]">24h Integration Activity</span>
+              <div className="text-xl font-semibold text-[#1F1B19] tabular-nums">
+                {(summary?.integration?.recentRequests24h ?? 0).toLocaleString("en-IN")}
+              </div>
+              <div className="text-[11px] text-[#78716C]">
+                {(summary?.integration?.recentFailures24h ?? 0).toLocaleString("en-IN")} failed or rejected requests
+              </div>
+            </div>
+
+            <div className="bg-white border border-[#E7E2DE] rounded-xl p-4 shadow-[0_1px_2px_rgba(31,27,25,0.04)] flex flex-col justify-between gap-2">
+              <span className="text-xs font-medium text-[#78716C]">Payment Outcomes &amp; Isolation</span>
+              <div className="flex flex-wrap gap-2 text-[11px] text-[#1F1B19] tabular-nums">
+                <span>Settled: <strong>{summary?.paymentOutcomes?.SETTLED ?? 0}</strong></span>
+                <span>Pending: <strong>{summary?.paymentOutcomes?.PENDING ?? 0}</strong></span>
+                <span>Declined: <strong>{summary?.paymentOutcomes?.DECLINED ?? 0}</strong></span>
+              </div>
+              <div className="text-[11px] text-[#78716C]">
+                {summary?.sandboxTransactions ?? 0} sandbox playground records excluded
+              </div>
+            </div>
           </div>
 
           {/* Primary Charts Grid */}

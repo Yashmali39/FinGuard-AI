@@ -1,0 +1,227 @@
+openapi: 3.0.3
+info:
+  title: FinGuard AI — Banking Integration API (Phase 2)
+  version: 2.0.0
+  description: >
+    Self-hosted, single-bank transaction fraud screening, payment outcome reconciliation,
+    and verified fraud feedback API. Current environment is locked to SANDBOX.
+servers:
+  - url: http://localhost:3000/api/v1
+    description: Local development default (configure PUBLIC_API_BASE_URL per deployment)
+components:
+  securitySchemes:
+    ServiceApiKey:
+      type: http
+      scheme: bearer
+      bearerFormat: "fg_test_<keyId>_<secret>"
+    HumanJwt:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ScreeningRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - externalTransactionId
+        - amount
+        - transactionType
+        - senderToken
+        - receiverToken
+        - occurredAt
+        - deviceType
+      properties:
+        externalTransactionId:
+          type: string
+          minLength: 3
+          maxLength: 100
+          example: "BANK-TXN-10001"
+        amount:
+          oneOf:
+            - type: number
+            - type: string
+          example: "50000.00"
+        currency:
+          type: string
+          enum: ["INR"]
+          default: "INR"
+        transactionType:
+          type: string
+          enum: ["UPI", "IMPS", "NEFT", "RTGS", "CARD"]
+        senderToken:
+          type: string
+          example: "CUSTOMER-101"
+        receiverToken:
+          type: string
+          example: "BENEFICIARY-202"
+        occurredAt:
+          type: string
+          format: date-time
+        deviceType:
+          type: string
+          enum: ["Mobile", "Desktop", "Tablet"]
+        deviceId:
+          type: string
+        ipAddress:
+          type: string
+        location:
+          type: object
+          additionalProperties: false
+          properties:
+            city: { type: string }
+            state: { type: string }
+            country: { type: string }
+        context:
+          type: object
+          additionalProperties: false
+          description: >
+            Optional risk context indicators. Omitting or passing null leaves the indicator
+            UNKNOWN and triggers conservative degraded rule evaluation rather than assuming false.
+            Server-derived historical features (such as isNewBeneficiary) cannot be overridden.
+          properties:
+            isForeignIp: { type: boolean, nullable: true }
+            locationMismatch: { type: boolean, nullable: true }
+    ScreeningResponse:
+      type: object
+      properties:
+        success: { type: boolean }
+        message: { type: string }
+        data:
+          type: object
+          properties:
+            assessmentId: { type: string }
+            externalTransactionId: { type: string }
+            referenceNumber: { type: string }
+            status: { type: string, enum: ["SCREENED", "UNDER_REVIEW", "REJECTED"] }
+            decision: { type: string, enum: ["APPROVE", "STEP_UP", "DECLINE"] }
+            paymentOutcome: { type: string, enum: ["UNKNOWN"] }
+            riskScore: { type: integer, minimum: 0, maximum: 100 }
+            riskCategory: { type: string, enum: ["SAFE", "SUSPICIOUS", "FRAUD"] }
+            confidence: { type: number, nullable: true }
+            confidenceAvailable: { type: boolean }
+            requiresAuth: { type: boolean }
+            reasonCodes: { type: array, items: { type: string } }
+            indicators: { type: array, items: { type: string } }
+            unknownRiskIndicators: { type: array, items: { type: string } }
+            explanation: { type: string }
+            modelVersion: { type: string }
+            evaluationSource:
+              type: string
+              enum: ["ML", "RULES_FALLBACK", "CONSERVATIVE_DEGRADED_RULES"]
+            isFallback: { type: boolean }
+            isSandbox: { type: boolean }
+            isReplay: { type: boolean }
+            evaluatedAt: { type: string, format: date-time }
+            processingTimeMs: { type: integer }
+    PaymentOutcomeRequest:
+      type: object
+      additionalProperties: false
+      required: [eventId, externalTransactionId, paymentOutcome, occurredAt]
+      properties:
+        eventId: { type: string, example: "OUTCOME-10001" }
+        externalTransactionId: { type: string, example: "BANK-TXN-10001" }
+        assessmentId: { type: string }
+        paymentOutcome:
+          type: string
+          enum: ["PENDING", "SETTLED", "CANCELLED", "DECLINED"]
+        occurredAt: { type: string, format: date-time }
+    FraudFeedbackRequest:
+      type: object
+      additionalProperties: false
+      required: [eventId, externalTransactionId, label, reason, occurredAt]
+      properties:
+        eventId: { type: string, example: "FEEDBACK-10001" }
+        externalTransactionId: { type: string, example: "BANK-TXN-10001" }
+        label:
+          type: string
+          enum: ["CONFIRMED_FRAUD", "CONFIRMED_LEGITIMATE", "INCONCLUSIVE"]
+        reason: { type: string }
+        occurredAt: { type: string, format: date-time }
+    ErrorResponse:
+      type: object
+      properties:
+        success: { type: boolean, example: false }
+        message: { type: string }
+        errorCode: { type: string }
+        correlationId: { type: string }
+paths:
+  /screening/evaluate:
+    post:
+      summary: Screen an external banking transaction synchronously (SCREENING_WRITE)
+      security:
+        - ServiceApiKey: []
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, minLength: 4, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScreeningRequest"
+      responses:
+        "200":
+          description: Screening decision returned or replayed idempotently
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScreeningResponse"
+        "400": { description: Validation error or missing Idempotency-Key }
+        "401": { description: Missing, invalid, expired, or revoked credential }
+        "403": { description: Insufficient scope or integration disabled }
+        "409": { description: Idempotency conflict or in-progress collision }
+        "429": { description: Rate limit exceeded }
+        "503": { description: Unable to produce valid risk assessment }
+  /screening/sandbox/evaluate:
+    post:
+      summary: Internal ADMIN sandbox playground screening (isolated isSandbox=true)
+      security:
+        - HumanJwt: []
+      responses:
+        "200":
+          description: Sandbox screening decision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScreeningResponse"
+        "401": { description: Invalid human JWT }
+        "403": { description: ADMIN role required }
+  /transactions/outcome:
+    post:
+      summary: Report actual payment settlement outcome from banking backend (OUTCOME_WRITE)
+      security:
+        - ServiceApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PaymentOutcomeRequest"
+      responses:
+        "200": { description: Outcome recorded or event replayed }
+        "401": { description: Invalid service credential }
+        "403": { description: Missing OUTCOME_WRITE scope }
+        "404": { description: Transaction not found }
+        "409": { description: Invalid transition, stale event, assessment mismatch, or payload conflict }
+        "429": { description: Rate limit exceeded }
+  /transactions/feedback:
+    post:
+      summary: Submit independently verified fraud/legitimate feedback (FEEDBACK_WRITE)
+      security:
+        - ServiceApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FraudFeedbackRequest"
+      responses:
+        "201": { description: Feedback recorded (with conflict flag if conflicting label exists) }
+        "200": { description: Identical eventId replayed idempotently }
+        "401": { description: Invalid service credential }
+        "403": { description: Missing FEEDBACK_WRITE scope }
+        "404": { description: Transaction not found }
+        "409": { description: EventId reused with different payload }
+        "429": { description: Rate limit exceeded }

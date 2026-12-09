@@ -9,6 +9,11 @@ import { Alerts } from "./pages/Alerts";
 import { Cases } from "./pages/Cases";
 import { Users } from "./pages/Users";
 import { Reports } from "./pages/Reports";
+import { BankIntegration } from "./pages/BankIntegration";
+import { ApiCredentials } from "./pages/ApiCredentials";
+import { ApiPlayground } from "./pages/ApiPlayground";
+import { IntegrationLogs } from "./pages/IntegrationLogs";
+import { AuditLogs } from "./pages/AuditLogs";
 import { ShieldCheckIcon } from "./components/ui/Icons";
 
 const ProtectedRoute = ({ children, requiredRole }) => {
@@ -90,6 +95,46 @@ function App() {
             element={
               <ProtectedRoute requiredRole="ADMIN">
                 <Users />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/integration/bank"
+            element={
+              <ProtectedRoute requiredRole="ADMIN">
+                <BankIntegration />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/integration/credentials"
+            element={
+              <ProtectedRoute requiredRole="ADMIN">
+                <ApiCredentials />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/integration/playground"
+            element={
+              <ProtectedRoute requiredRole="ADMIN">
+                <ApiPlayground />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/integration/logs"
+            element={
+              <ProtectedRoute requiredRole="ADMIN">
+                <IntegrationLogs />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/audit-logs"
+            element={
+              <ProtectedRoute requiredRole="ADMIN">
+                <AuditLogs />
               </ProtectedRoute>
             }
           />

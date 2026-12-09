@@ -94,6 +94,60 @@ enum AlertSource {
   RULE_ENGINE
 }
 
+enum EnvironmentMode {
+  SANDBOX
+}
+
+enum ApiScope {
+  SCREENING_WRITE
+  OUTCOME_WRITE
+  FEEDBACK_WRITE
+}
+
+enum CredentialStatus {
+  ACTIVE
+  ROTATED
+  REVOKED
+}
+
+enum IdempotencyStatus {
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum IngestionSource {
+  REALTIME_SCREENING
+  HISTORICAL_IMPORT
+  SANDBOX_PLAYGROUND
+  LEGACY_PHASE1
+}
+
+enum FeedbackLabel {
+  CONFIRMED_FRAUD
+  CONFIRMED_LEGITIMATE
+  INCONCLUSIVE
+}
+
+enum ActorType {
+  USER
+  SERVICE
+  SYSTEM
+}
+
+enum IntegrationResultCategory {
+  SUCCESS
+  REPLAY
+  AUTH_FAILURE
+  FORBIDDEN
+  RATE_LIMITED
+  VALIDATION_ERROR
+  CONFLICT
+  DEGRADED_ML
+  SERVICE_UNAVAILABLE
+  ERROR
+}
+
 model User {
   id         String     @id @default(cuid())
   userId     String     @unique
@@ -108,9 +162,12 @@ model User {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  investigationNotes InvestigationNote[]
-  fraudCases         FraudCase[]         @relation("AssignedFraudCases")
-  alerts             Alert[]             @relation("AssignedAlerts")
+  investigationNotes    InvestigationNote[]
+  fraudCases            FraudCase[]         @relation("AssignedFraudCases")
+  alerts                Alert[]             @relation("AssignedAlerts")
+  updatedBankConfigs    BankConfig[]        @relation("BankConfigUpdatedBy")
+  createdApiCredentials ApiCredential[]     @relation("ApiCredentialCreatedBy")
+  recordedFeedbacks     FraudFeedback[]     @relation("FraudFeedbackRecordedBy")
 }
 
 model Transaction {
@@ -126,22 +183,32 @@ model Transaction {
 
   transactionType TransactionType
 
-  deviceId   String
-  deviceType String
+  deviceId   String?
+  deviceType String?
 
-  ipAddress String
+  ipAddress String?
 
-  city    String
-  state   String
-  country String
+  city    String?
+  state   String?
+  country String?
 
   status            TransactionStatus
   screeningDecision ScreeningDecision?
   paymentOutcome    PaymentOutcome     @default(UNKNOWN)
 
+  ingestionSource    IngestionSource @default(HISTORICAL_IMPORT)
+  isSandbox          Boolean         @default(false)
+  occurredAt         DateTime?
+  requestHash        String?
+  sourceCredentialId String?
+  sourceCredential   ApiCredential?  @relation(fields: [sourceCredentialId], references: [id], onDelete: SetNull)
+
   riskAssessment RiskAssessment?
 
-  alerts Alert[]
+  alerts             Alert[]
+  idempotencyRecords IdempotencyRecord[]
+  outcomeEvents      PaymentOutcomeEvent[]
+  fraudFeedbacks     FraudFeedback[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -153,6 +220,8 @@ model Transaction {
   @@index([senderAccountNumber])
   @@index([receiverAccountNumber])
   @@index([transactionType])
+  @@index([ingestionSource, isSandbox])
+  @@index([sourceCredentialId])
 }
 
 model RiskAssessment {
@@ -161,12 +230,15 @@ model RiskAssessment {
   transactionId String      @unique
   transaction   Transaction @relation(fields: [transactionId], references: [id])
 
-  riskScore    Int
-  prediction   Prediction
-  confidence   Float
-  modelVersion String
-  explanation  String
-  evaluatedAt  DateTime   @default(now())
+  riskScore        Int
+  prediction       Prediction
+  confidence       Float?
+  modelVersion     String
+  evaluationSource String     @default("ML")
+  explanation      String
+  evaluatedAt      DateTime   @default(now())
+
+  outcomeEvents PaymentOutcomeEvent[]
 
   @@index([riskScore])
   @@index([prediction])
@@ -246,4 +318,179 @@ model InvestigationNote {
 
   @@index([fraudCaseId])
   @@index([userId])
+}
+
+model BankConfig {
+  id                          String          @id @default(cuid())
+  singletonKey                String          @unique @default("DEFAULT")
+  bankName                    String
+  bankCode                    String
+  technicalContactName        String
+  technicalContactEmail       String
+  officialWebsite             String?
+  notificationEndpoint        String?
+  notificationDeliveryEnabled Boolean         @default(false)
+  environment                 EnvironmentMode @default(SANDBOX)
+  isEnabled                   Boolean         @default(false)
+
+  updatedById String?
+  updatedBy   User?   @relation("BankConfigUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model ApiCredential {
+  id              String           @id @default(cuid())
+  serviceIdentity String
+  name            String
+  description     String?
+  keyPrefix       String           @unique
+  keyHash         String
+  scopes          ApiScope[]
+  status          CredentialStatus @default(ACTIVE)
+  expiresAt       DateTime?
+  lastUsedAt      DateTime?
+  revokedAt       DateTime?
+
+  rotatedFromId String?        @unique
+  rotatedFrom   ApiCredential? @relation("CredentialRotation", fields: [rotatedFromId], references: [id], onDelete: SetNull)
+  rotatedTo     ApiCredential? @relation("CredentialRotation")
+
+  createdById String
+  createdBy   User   @relation("ApiCredentialCreatedBy", fields: [createdById], references: [id])
+
+  transactions  Transaction[]
+  outcomeEvents PaymentOutcomeEvent[]
+  feedbacks     FraudFeedback[]
+  requestLogs   IntegrationRequestLog[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, expiresAt])
+  @@index([serviceIdentity])
+  @@index([createdById])
+}
+
+model IdempotencyRecord {
+  id                    String            @id @default(cuid())
+  namespace             String
+  idempotencyKey        String
+  serviceIdentity       String
+  operation             String
+  requestHash           String
+  status                IdempotencyStatus @default(PROCESSING)
+  attemptToken          String
+  leaseExpiresAt        DateTime
+  externalTransactionId String?
+  senderToken           String?
+  amount                Decimal?
+  occurredAt            DateTime?
+
+  transactionId String?
+  transaction   Transaction? @relation(fields: [transactionId], references: [id], onDelete: SetNull)
+
+  assessmentId   String?
+  responseStatus Int?
+  responseBody   Json?
+  expiresAt      DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([namespace, serviceIdentity, operation, idempotencyKey])
+  @@index([externalTransactionId])
+  @@index([status, leaseExpiresAt])
+  @@index([namespace, senderToken, status, leaseExpiresAt])
+}
+
+model PaymentOutcomeEvent {
+  id              String         @id @default(cuid())
+  eventId         String         @unique
+  requestHash     String
+  transactionId   String
+  transaction     Transaction    @relation(fields: [transactionId], references: [id])
+  assessmentId    String?
+  riskAssessment  RiskAssessment? @relation(fields: [assessmentId], references: [id], onDelete: SetNull)
+  previousOutcome PaymentOutcome
+  reportedOutcome PaymentOutcome
+  discrepancyFlag Boolean        @default(false)
+  discrepancyNote String?
+
+  sourceCredentialId String?
+  sourceCredential   ApiCredential? @relation(fields: [sourceCredentialId], references: [id], onDelete: SetNull)
+
+  occurredAt DateTime
+  receivedAt DateTime @default(now())
+
+  @@index([transactionId, occurredAt])
+  @@index([sourceCredentialId])
+}
+
+model FraudFeedback {
+  id          String        @id @default(cuid())
+  eventId     String        @unique
+  requestHash String
+  transactionId String
+  transaction Transaction   @relation(fields: [transactionId], references: [id])
+  label       FeedbackLabel
+  reason      String
+
+  sourceCredentialId String?
+  sourceCredential   ApiCredential? @relation(fields: [sourceCredentialId], references: [id], onDelete: SetNull)
+
+  recordedByUserId String?
+  recordedByUser   User?   @relation("FraudFeedbackRecordedBy", fields: [recordedByUserId], references: [id], onDelete: SetNull)
+
+  hasConflict  Boolean  @default(false)
+  conflictNote String?
+  occurredAt   DateTime
+  createdAt    DateTime @default(now())
+
+  @@index([transactionId, createdAt])
+  @@index([label])
+}
+
+model AuditLog {
+  id            String    @id @default(cuid())
+  eventId       String    @unique
+  eventType     String
+  actorType     ActorType
+  actorId       String
+  actorLabel    String?
+  resourceType  String
+  resourceId    String
+  summary       String
+  metadata      Json?
+  correlationId String?
+  createdAt     DateTime  @default(now())
+
+  @@index([eventType, createdAt])
+  @@index([resourceType, resourceId])
+  @@index([createdAt])
+}
+
+model IntegrationRequestLog {
+  id             String                    @id @default(cuid())
+  requestId      String                    @unique
+  credentialId   String?
+  credential     ApiCredential?            @relation(fields: [credentialId], references: [id], onDelete: SetNull)
+  serviceName    String?
+  operation      String
+  method         String
+  path           String
+  httpStatus     Int
+  durationMs     Int
+  transactionRef String?
+  assessmentRef  String?
+  resultCategory IntegrationResultCategory
+  errorCode      String?
+  isReplay       Boolean                   @default(false)
+  createdAt      DateTime                  @default(now())
+
+  @@index([createdAt])
+  @@index([credentialId, createdAt])
+  @@index([resultCategory, httpStatus])
+  @@index([operation])
 }

@@ -1,23 +1,52 @@
 import express from "express";
-import { evaluateScreening } from "./screening.controller.js";
+import {
+  evaluateExternalScreening,
+  evaluateSandboxScreening,
+} from "./screening.controller.js";
 import verifyToken from "../../middleware/verifyToken.js";
 import authorize from "../../middleware/authorize.js";
+import {
+  verifyServiceCredential,
+  requireScope,
+} from "../../middleware/serviceAuth.js";
+import {
+  preAuthIntegrationLimiter,
+  screeningRateLimiter,
+} from "../../middleware/rateLimiters.js";
+import { trackIntegrationRequest } from "../../middleware/integrationLogger.js";
 import { validateRequest } from "../../middleware/validateRequest.js";
-import { evaluateScreeningSchema } from "./screening.validation.js";
+import {
+  externalScreeningSchema,
+  sandboxScreeningSchema,
+} from "./screening.validation.js";
 
 const router = express.Router();
 
 /**
- * Authenticated Transaction Screening Endpoint (Phase 1 Sandbox Access)
- * Evaluates inbound transaction payloads independently of any banking system.
- * External service-to-service API credentials will be introduced in Phase 2.
+ * External Service-to-Service Screening Endpoint
+ * Requires scoped service credential (SCREENING_WRITE) and Idempotency-Key header.
  */
 router.post(
   "/evaluate",
+  trackIntegrationRequest("SCREENING_EVALUATE"),
+  preAuthIntegrationLimiter,
+  verifyServiceCredential({ requireIntegrationEnabled: true }),
+  requireScope("SCREENING_WRITE"),
+  screeningRateLimiter,
+  validateRequest(externalScreeningSchema),
+  evaluateExternalScreening
+);
+
+/**
+ * Internal ADMIN-only Sandbox Playground Screening Endpoint
+ * Uses human JWT authentication and isolates records under isSandbox=true.
+ */
+router.post(
+  "/sandbox/evaluate",
   verifyToken,
-  authorize("ADMIN", "MANAGER", "ANALYST"),
-  validateRequest(evaluateScreeningSchema),
-  evaluateScreening
+  authorize("ADMIN"),
+  validateRequest(sandboxScreeningSchema),
+  evaluateSandboxScreening
 );
 
 export default router;

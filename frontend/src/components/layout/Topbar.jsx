@@ -8,6 +8,11 @@ const ROUTE_META = {
   "/alerts": { title: "Fraud Alerts", section: "Monitoring" },
   "/cases": { title: "Investigations", section: "Monitoring" },
   "/reports": { title: "Reports & Analytics", section: "Analytics" },
+  "/integration/bank": { title: "Bank Integration", section: "Administration" },
+  "/integration/credentials": { title: "API Credentials", section: "Administration" },
+  "/integration/playground": { title: "API Playground", section: "Administration" },
+  "/integration/logs": { title: "Integration Logs", section: "Administration" },
+  "/audit-logs": { title: "Audit Logs", section: "Administration" },
   "/users": { title: "Employee Management", section: "Administration" },
 };
 
