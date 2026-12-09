@@ -208,66 +208,124 @@ export const listCredentials = async (query = {}) => {
   });
 };
 
-export const createCredential = async (payload, adminUser, correlationId = null) => {
+const MAX_AUTO_SERVICE_IDENTITY_ATTEMPTS = 10;
+
+const acquireServiceIdentityLock = async (tx, serviceIdentity) => {
+  await tx.$executeRaw`
+    SELECT pg_advisory_xact_lock(
+      hashtextextended(${`api_credential_service_identity:${serviceIdentity}`}, 0)
+    )
+  `;
+};
+
+export const createCredential = async (
+  payload,
+  adminUser,
+  correlationId = null,
+  options = {}
+) => {
   const { keyPrefix, rawKey, keyHash } = generateApiCredentialSecret();
   const expiresAt = payload.expiresInDays
     ? new Date(Date.now() + payload.expiresInDays * 24 * 60 * 60 * 1000)
     : null;
   const uniqueScopes = Array.from(new Set(payload.scopes));
-  const serviceIdentity = payload.serviceIdentity || toServiceSlug(payload.name);
+  const generateSlugFn =
+    typeof options.generateServiceSlug === "function"
+      ? options.generateServiceSlug
+      : toServiceSlug;
+  const explicitServiceIdentity = payload.serviceIdentity || null;
 
-  const credential = await prisma.$transaction(async (tx) => {
-    if (payload.serviceIdentity) {
-      const existingService = await tx.apiCredential.findFirst({
-        where: { serviceIdentity },
-        select: { id: true },
-      });
-      if (existingService) {
-        throw new ApiError(
-          409,
-          "serviceIdentity is already assigned to an existing service credential. Use credential rotation to replace keys or choose a distinct serviceIdentity.",
-          { errorCode: "SERVICE_IDENTITY_IN_USE" }
-        );
+  let credential;
+  try {
+    credential = await prisma.$transaction(async (tx) => {
+      let resolvedServiceIdentity = explicitServiceIdentity;
+
+      if (resolvedServiceIdentity) {
+        await acquireServiceIdentityLock(tx, resolvedServiceIdentity);
+        const existingService = await tx.apiCredential.findFirst({
+          where: { serviceIdentity: resolvedServiceIdentity },
+          select: { id: true },
+        });
+        if (existingService) {
+          throw new ApiError(
+            409,
+            "serviceIdentity is already assigned to an existing service credential. Use credential rotation to replace keys or choose a distinct serviceIdentity.",
+            { errorCode: "SERVICE_IDENTITY_IN_USE" }
+          );
+        }
+      } else {
+        let allocated = null;
+        for (let attempt = 0; attempt < MAX_AUTO_SERVICE_IDENTITY_ATTEMPTS; attempt += 1) {
+          const candidate = generateSlugFn(payload.name, attempt);
+          await acquireServiceIdentityLock(tx, candidate);
+          const existingService = await tx.apiCredential.findFirst({
+            where: { serviceIdentity: candidate },
+            select: { id: true },
+          });
+          if (!existingService) {
+            allocated = candidate;
+            break;
+          }
+        }
+
+        if (!allocated) {
+          throw new ApiError(
+            409,
+            "Unable to allocate a unique serviceIdentity concurrently. Please retry or supply a distinct serviceIdentity.",
+            { errorCode: "SERVICE_IDENTITY_GENERATION_CONFLICT", retryable: true }
+          );
+        }
+
+        resolvedServiceIdentity = allocated;
       }
-    }
 
-    const created = await tx.apiCredential.create({
-      data: {
-        serviceIdentity,
-        name: payload.name,
-        description: payload.description ?? null,
-        keyPrefix,
-        keyHash,
-        scopes: uniqueScopes,
-        status: "ACTIVE",
-        expiresAt,
-        createdById: adminUser.id,
-      },
-      select: SAFE_CREDENTIAL_SELECT,
-    });
-
-    await recordAuditLog(
-      {
-        eventType: "API_CREDENTIAL_CREATED",
-        actorType: "USER",
-        actorId: adminUser.id,
-        actorLabel: `${adminUser.name} (${adminUser.userId})`,
-        resourceType: "ApiCredential",
-        resourceId: created.id,
-        summary: `Created API credential "${created.name}" (${created.keyPrefix}...)`,
-        metadata: {
-          serviceIdentity: created.serviceIdentity,
-          keyPrefix: created.keyPrefix,
-          scopes: created.scopes,
-          expiresAt: created.expiresAt,
+      const created = await tx.apiCredential.create({
+        data: {
+          serviceIdentity: resolvedServiceIdentity,
+          name: payload.name,
+          description: payload.description ?? null,
+          keyPrefix,
+          keyHash,
+          scopes: uniqueScopes,
+          status: "ACTIVE",
+          expiresAt,
+          createdById: adminUser.id,
         },
-        correlationId,
-      },
-      tx
-    );
+        select: SAFE_CREDENTIAL_SELECT,
+      });
 
-    return created;
-  });
+      await recordAuditLog(
+        {
+          eventType: "API_CREDENTIAL_CREATED",
+          actorType: "USER",
+          actorId: adminUser.id,
+          actorLabel: `${adminUser.name} (${adminUser.userId})`,
+          resourceType: "ApiCredential",
+          resourceId: created.id,
+          summary: `Created API credential "${created.name}" (${created.keyPrefix}...)`,
+          metadata: {
+            serviceIdentity: created.serviceIdentity,
+            keyPrefix: created.keyPrefix,
+            scopes: created.scopes,
+            expiresAt: created.expiresAt,
+          },
+          correlationId,
+        },
+        tx
+      );
+
+      return created;
+    });
+  } catch (err) {
+    if (err?.code === "P2002") {
+      throw new ApiError(
+        409,
+        "serviceIdentity is already assigned to an existing service credential. Use credential rotation to replace keys or choose a distinct serviceIdentity.",
+        { errorCode: "SERVICE_IDENTITY_IN_USE" }
+      );
+    }
+    throw err;
+  }
 
   return {
     credential,

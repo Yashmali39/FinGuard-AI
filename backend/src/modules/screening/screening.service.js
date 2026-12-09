@@ -61,6 +61,63 @@ const buildCanonicalRequestObject = (
   },
 });
 
+/**
+ * Computes provably equivalent pre-hardening (commit 6d2b3ae) request hashes so
+ * existing migrated IdempotencyRecord and Transaction entries replay safely without
+ * overwriting stored hashes or accepting conflicting payloads.
+ *
+ * Explicit backward-compatibility scope & limitations (P2-R01):
+ * 1) Omitted `context` object (`input.context === undefined`): Under 6d2b3ae, this
+ *    exclusively hashed `context: null` (distinct from any `{ ... }` object), so
+ *    equivalency is provable for external requests and for sandbox requests supplying
+ *    explicit `externalTransactionId` and `occurredAt`.
+ * 2) Partial `context` objects (e.g. `{}` or `{ isForeignIp: true }` without
+ *    `locationMismatch`): 6d2b3ae coerced omitted indicators inside `context` via
+ *    `Boolean(undefined) === false`, collapsing missing indicators into the same SHA-256
+ *    digest as explicit `false`. Those cannot be distinguished from explicit `false` and
+ *    are intentionally excluded so conflicting payloads are never silently accepted.
+ * 3) Sandbox requests stored under 6d2b3ae with omitted `externalTransactionId` or
+ *    omitted `occurredAt`: 6d2b3ae hashed server-generated values directly into
+ *    `requestHash`. Equivalency cannot be re-verified on retry; normalized
+ *    `serviceIdentity` ensures retries still match the existing `IdempotencyRecord` and
+ *    fail closed with 409 rather than silently executing a duplicate transaction.
+ */
+const buildLegacyPreHardeningRequestHashes = (
+  input,
+  { isSandbox, normalizedSandboxExplicitId, externalTransactionId, occurredAtIso }
+) => {
+  if (isSandbox && (!normalizedSandboxExplicitId || !input.occurredAt)) {
+    return [];
+  }
+
+  if (input.context !== undefined) {
+    return [];
+  }
+
+  const legacyCanonicalPayload = {
+    externalTransactionId: isSandbox ? normalizedSandboxExplicitId : externalTransactionId,
+    amount: input.amount,
+    currency: input.currency,
+    transactionType: input.transactionType,
+    senderToken: input.senderToken,
+    receiverToken: input.receiverToken,
+    occurredAt: occurredAtIso,
+    deviceType: input.deviceType,
+    deviceId: input.deviceId || null,
+    ipAddress: input.ipAddress || null,
+    location: input.location
+      ? {
+          city: input.location.city || null,
+          state: input.location.state || null,
+          country: input.location.country || null,
+        }
+      : null,
+    context: null,
+  };
+
+  return [hashCanonicalPayload(legacyCanonicalPayload)];
+};
+
 const parseExplanationJson = (raw) => {
   if (!raw) return {};
   try {
@@ -132,7 +189,7 @@ const fetchCommittedTransaction = async (externalTransactionId) => {
   });
 };
 
-const buildReplayFromCommitted = (committedTx, requestHash, isSandbox) => {
+const buildReplayFromCommitted = (committedTx, acceptableRequestHashes, isSandbox) => {
   if (committedTx.isSandbox !== isSandbox) {
     throw new ApiError(
       409,
@@ -149,7 +206,11 @@ const buildReplayFromCommitted = (committedTx, requestHash, isSandbox) => {
     );
   }
 
-  if (committedTx.requestHash !== requestHash) {
+  const accepted = Array.isArray(acceptableRequestHashes)
+    ? acceptableRequestHashes
+    : [acceptableRequestHashes];
+
+  if (!accepted.includes(committedTx.requestHash)) {
     throw new ApiError(
       409,
       "Transaction identifier was already screened with a different request payload.",
@@ -185,12 +246,12 @@ const buildReplayFromCommitted = (committedTx, requestHash, isSandbox) => {
  * or the ADMIN-only sandbox playground.
  *
  * Historical feature policy (Phase 2):
- * - Velocity, amount sum, and beneficiary novelty count committed REALTIME_SCREENING
- *   records (attempted screenings, not settled payments) in [occurredAt - 60m, occurredAt),
- *   strictly excluding LEGACY_PHASE1, HISTORICAL_IMPORT, and SANDBOX_PLAYGROUND.
- * - Active non-expired PROCESSING IdempotencyRecord leases in the same namespace for the
- *   same senderToken with distinct transaction IDs are included to prevent concurrent bursts
- *   from under-counting velocity without holding DB locks open across ML network calls.
+ * - Velocity, amount sum, and beneficiary novelty are derived inside a single short
+ *   read-only REPEATABLE READ PostgreSQL snapshot covering committed records in
+ *   [occurredAt - 60m, occurredAt] (strictly isolated by isSandbox & ingestionSource) and
+ *   deduplicated active PROCESSING IdempotencyRecord leases (GROUP BY externalTransactionId
+ *   with conservative MAX(amount), excluding records already committed in Transaction).
+ * - All DB transactions and snapshot connections close cleanly BEFORE calling ML inference.
  */
 export const screenTransaction = async (
   validatedBody,
@@ -203,6 +264,7 @@ export const screenTransaction = async (
     leaseMs = env.IDEMPOTENCY_LEASE_MS,
     waitMs = env.IDEMPOTENCY_WAIT_MS,
     evaluateFraudFn = evaluateTransactionFraud,
+    beforeInFlightSnapshotHook = null,
   } = {}
 ) => {
   const startedAt = Date.now();
@@ -235,6 +297,13 @@ export const screenTransaction = async (
     occurredAtForHash: validatedBody.occurredAt ? occurredAtIso : null,
   });
   const requestHash = hashCanonicalPayload(canonicalPayload);
+  const legacyRequestHashes = buildLegacyPreHardeningRequestHashes(validatedBody, {
+    isSandbox,
+    normalizedSandboxExplicitId,
+    externalTransactionId,
+    occurredAtIso,
+  });
+  const acceptableRequestHashes = [requestHash, ...legacyRequestHashes];
 
   let slot = null;
   if (idempotencyKey) {
@@ -244,6 +313,7 @@ export const screenTransaction = async (
       serviceIdentity,
       operation,
       requestHash,
+      acceptableRequestHashes,
       externalTransactionId,
       senderToken: validatedBody.senderToken,
       amount: validatedBody.amount,
@@ -262,10 +332,122 @@ export const screenTransaction = async (
   }
 
   try {
-    // Secondary guard: enforce global externalTransactionId uniqueness across services & keys
-    const existingTx = await fetchCommittedTransaction(externalTransactionId);
-    if (existingTx) {
-      const replay = buildReplayFromCommitted(existingTx, requestHash, isSandbox);
+    const velocityWindowStart = new Date(occurredAt.getTime() - 60 * 60 * 1000);
+    const historyFilter = isSandbox
+      ? { isSandbox: true, ingestionSource: "SANDBOX_PLAYGROUND" }
+      : { isSandbox: false, ingestionSource: "REALTIME_SCREENING" };
+
+    // Derive committed history + deduplicated active in-flight leases from one consistent
+    // PostgreSQL MVCC snapshot (REPEATABLE READ) so concurrent commits are neither missed
+    // nor double-counted, and release the snapshot before invoking ML inference.
+    const snapshot = await prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+
+        const committedTx = await tx.transaction.findUnique({
+          where: { transactionId: externalTransactionId },
+          include: {
+            riskAssessment: true,
+            alerts: {
+              include: { fraudCase: true },
+              orderBy: { createdAt: "asc" },
+            },
+          },
+        });
+
+        if (committedTx) {
+          return { existingTx: committedTx };
+        }
+
+        const [committedAgg, priorTransfersToRecipient] = await Promise.all([
+          tx.transaction.aggregate({
+            where: {
+              ...historyFilter,
+              senderAccountNumber: validatedBody.senderToken,
+              transactionId: { not: externalTransactionId },
+              occurredAt: {
+                gte: velocityWindowStart,
+                lte: occurredAt,
+              },
+            },
+            _count: { _all: true },
+            _sum: { amount: true },
+          }),
+          tx.transaction.count({
+            where: {
+              ...historyFilter,
+              senderAccountNumber: validatedBody.senderToken,
+              receiverAccountNumber: validatedBody.receiverToken,
+              transactionId: { not: externalTransactionId },
+              occurredAt: { lte: occurredAt },
+            },
+          }),
+        ]);
+
+        if (typeof beforeInFlightSnapshotHook === "function") {
+          await beforeInFlightSnapshotHook();
+        }
+
+        const now = new Date();
+        const excludeSlotId = slot?.recordId || "__no_slot__";
+        // Prisma DateTime columns use TIMESTAMP(3) (UTC without tz); convert timestamptz params explicitly to UTC.
+        const inFlightRows = await tx.$queryRaw`
+          SELECT
+            dedup."externalTransactionId",
+            dedup."maxAmount"::text AS "amount"
+          FROM (
+            SELECT
+              COALESCE(ir."externalTransactionId", 'id:' || ir."id") AS "dedupKey",
+              MAX(ir."externalTransactionId") AS "externalTransactionId",
+              COALESCE(MAX(ir."amount"), 0) AS "maxAmount"
+            FROM "IdempotencyRecord" ir
+            WHERE ir."namespace" = ${namespace}
+              AND ir."senderToken" = ${validatedBody.senderToken}
+              AND ir."status" = 'PROCESSING'
+              AND ir."leaseExpiresAt" > (${now}::timestamptz AT TIME ZONE 'UTC')
+              AND ir."id" <> ${excludeSlotId}
+              AND (
+                ir."externalTransactionId" IS NULL
+                OR (
+                  ir."externalTransactionId" <> ${externalTransactionId}
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM "Transaction" t
+                    WHERE t."transactionId" = ir."externalTransactionId"
+                  )
+                )
+              )
+              AND ir."occurredAt" >= (${velocityWindowStart}::timestamptz AT TIME ZONE 'UTC')
+              AND ir."occurredAt" <= (${occurredAt}::timestamptz AT TIME ZONE 'UTC')
+            GROUP BY COALESCE(ir."externalTransactionId", 'id:' || ir."id")
+          ) dedup
+        `;
+
+        return {
+          existingTx: null,
+          committedVelocityCount: committedAgg._count?._all || 0,
+          committedAmountSum: committedAgg._sum?.amount
+            ? new Prisma.Decimal(committedAgg._sum.amount)
+            : new Prisma.Decimal(0),
+          priorTransfersToRecipient,
+          inFlightCount: inFlightRows.length,
+          inFlightAmountSum: inFlightRows.reduce(
+            (acc, row) => acc.plus(new Prisma.Decimal(row.amount || "0")),
+            new Prisma.Decimal(0)
+          ),
+        };
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+      }
+    );
+
+    if (snapshot.existingTx) {
+      const replay = buildReplayFromCommitted(
+        snapshot.existingTx,
+        acceptableRequestHashes,
+        isSandbox
+      );
       if (slot) {
         await prisma.$transaction(async (tx) => {
           await finalizeIdempotencyInTx(tx, {
@@ -281,80 +463,10 @@ export const screenTransaction = async (
       return replay.responseBody;
     }
 
-    // Event-time bounded historical feature derivation (strictly isolated by source & sandbox)
-    const velocityWindowStart = new Date(occurredAt.getTime() - 60 * 60 * 1000);
-    const historyFilter = isSandbox
-      ? { isSandbox: true, ingestionSource: "SANDBOX_PLAYGROUND" }
-      : { isSandbox: false, ingestionSource: "REALTIME_SCREENING" };
-
-    const now = new Date();
-    const [
-      velocityCount,
-      recentTransactions,
-      priorTransfersToRecipient,
-      activeConcurrentSlots,
-    ] = await Promise.all([
-      prisma.transaction.count({
-        where: {
-          ...historyFilter,
-          senderAccountNumber: validatedBody.senderToken,
-          occurredAt: {
-            gte: velocityWindowStart,
-            lt: occurredAt,
-          },
-        },
-      }),
-      prisma.transaction.findMany({
-        where: {
-          ...historyFilter,
-          senderAccountNumber: validatedBody.senderToken,
-          occurredAt: {
-            gte: velocityWindowStart,
-            lt: occurredAt,
-          },
-        },
-        select: { amount: true },
-      }),
-      prisma.transaction.count({
-        where: {
-          ...historyFilter,
-          senderAccountNumber: validatedBody.senderToken,
-          receiverAccountNumber: validatedBody.receiverToken,
-          occurredAt: { lt: occurredAt },
-        },
-      }),
-      prisma.idempotencyRecord.findMany({
-        where: {
-          namespace,
-          senderToken: validatedBody.senderToken,
-          status: "PROCESSING",
-          leaseExpiresAt: { gt: now },
-          ...(slot?.recordId ? { id: { not: slot.recordId } } : {}),
-          externalTransactionId: { not: externalTransactionId },
-          occurredAt: {
-            gte: velocityWindowStart,
-            lte: occurredAt,
-          },
-        },
-        select: { amount: true },
-      }),
-    ]);
-
-    const committedAmountSum = recentTransactions.reduce(
-      (acc, curr) => acc.plus(new Prisma.Decimal(curr.amount)),
-      new Prisma.Decimal(0)
-    );
-    const concurrentAmountSum = activeConcurrentSlots.reduce(
-      (acc, curr) =>
-        curr.amount !== null && curr.amount !== undefined
-          ? acc.plus(new Prisma.Decimal(curr.amount))
-          : acc,
-      new Prisma.Decimal(0)
-    );
-
-    const velocityLastHour = velocityCount + activeConcurrentSlots.length;
-    const amountSumLastHour = committedAmountSum.plus(concurrentAmountSum);
-    const isNewBeneficiary = priorTransfersToRecipient === 0 ? 1 : 0;
+    const velocityLastHour = snapshot.committedVelocityCount + snapshot.inFlightCount;
+    const amountSumLastHour = snapshot.committedAmountSum.plus(snapshot.inFlightAmountSum);
+    const isNewBeneficiary = snapshot.priorTransfersToRecipient === 0 ? 1 : 0;
+    const activeConcurrentSlotsCount = snapshot.inFlightCount;
     const hour = deriveHourInTimezone(occurredAt);
 
     const isForeignIp =
@@ -449,7 +561,7 @@ export const screenTransaction = async (
         evaluationSource:
           evaluation.evaluationSource || (evaluation.isFallback ? "RULES_FALLBACK" : "ML"),
         criticalRuleTriggered: Boolean(evaluation.criticalRuleTriggered),
-        concurrentInFlightCount: activeConcurrentSlots.length,
+        concurrentInFlightCount: activeConcurrentSlotsCount,
         featuresUsed: features,
       });
 
@@ -535,7 +647,11 @@ export const screenTransaction = async (
       const committedTx = await fetchCommittedTransaction(externalTransactionId);
       if (committedTx) {
         try {
-          const replay = buildReplayFromCommitted(committedTx, requestHash, isSandbox);
+          const replay = buildReplayFromCommitted(
+            committedTx,
+            acceptableRequestHashes,
+            isSandbox
+          );
           if (slot) {
             await prisma.$transaction(async (tx) => {
               await finalizeIdempotencyInTx(tx, {

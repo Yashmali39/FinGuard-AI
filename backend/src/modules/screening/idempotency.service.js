@@ -17,6 +17,7 @@ export const acquireIdempotencySlot = async ({
   serviceIdentity,
   operation,
   requestHash,
+  acceptableRequestHashes = null,
   externalTransactionId = null,
   senderToken = null,
   amount = null,
@@ -27,6 +28,10 @@ export const acquireIdempotencySlot = async ({
   const attemptToken = crypto.randomUUID();
   const leaseExpiresAt = new Date(Date.now() + leaseMs);
   const decimalAmount = amount !== null && amount !== undefined ? new Prisma.Decimal(amount) : null;
+  const acceptedHashes =
+    Array.isArray(acceptableRequestHashes) && acceptableRequestHashes.length > 0
+      ? acceptableRequestHashes
+      : [requestHash];
 
   try {
     const created = await prisma.idempotencyRecord.create({
@@ -79,6 +84,7 @@ export const acquireIdempotencySlot = async ({
         serviceIdentity,
         operation,
         requestHash,
+        acceptableRequestHashes: acceptedHashes,
         externalTransactionId,
         senderToken,
         amount,
@@ -88,10 +94,10 @@ export const acquireIdempotencySlot = async ({
       });
     }
 
-    if (existing.requestHash !== requestHash) {
+    if (!acceptedHashes.includes(existing.requestHash)) {
       throw new ApiError(
         409,
-        "Idempotency-Key has already been used with a different request payload.",
+        "Idempotency-Key has already been used with a different request payload or an unverifiable legacy fingerprint.",
         { errorCode: "IDEMPOTENCY_PAYLOAD_CONFLICT" }
       );
     }
