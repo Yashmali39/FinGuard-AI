@@ -89,6 +89,11 @@ enum Prediction {
   FRAUD
 }
 
+enum RiskClassification {
+  LOW_RISK
+  SUSPECTED
+}
+
 enum AlertSource {
   AI_MODEL
   RULE_ENGINE
@@ -168,6 +173,7 @@ model User {
   updatedBankConfigs    BankConfig[]        @relation("BankConfigUpdatedBy")
   createdApiCredentials ApiCredential[]     @relation("ApiCredentialCreatedBy")
   recordedFeedbacks     FraudFeedback[]     @relation("FraudFeedbackRecordedBy")
+  createdRiskPolicies   RiskPolicy[]        @relation("RiskPolicyCreatedBy")
 }
 
 model Transaction {
@@ -230,18 +236,61 @@ model RiskAssessment {
   transactionId String      @unique
   transaction   Transaction @relation(fields: [transactionId], references: [id])
 
-  riskScore        Int
-  prediction       Prediction
-  confidence       Float?
-  modelVersion     String
-  evaluationSource String     @default("ML")
-  explanation      String
-  evaluatedAt      DateTime   @default(now())
+  riskScore            Int
+  prediction           Prediction
+  riskClassification   RiskClassification?
+  confidence           Float?
+  modelName            String?
+  modelVersion         String
+  featureSchemaVersion String?
+  policyId             String?
+  policy               RiskPolicy?         @relation(fields: [policyId], references: [id], onDelete: Restrict)
+  policyVersion        Int?
+  evaluationSource     String              @default("ML")
+  explanationStatus    String?
+  explanation          String
+  mlExplanations       Json?
+  evaluatedAt          DateTime            @default(now())
 
   outcomeEvents PaymentOutcomeEvent[]
 
   @@index([riskScore])
   @@index([prediction])
+  @@index([riskClassification])
+  @@index([modelVersion, policyVersion])
+}
+
+model RiskPolicy {
+  id                       String       @id @default(cuid())
+  version                  Int          @unique
+  name                     String       @default("Default Sandbox Policy")
+  suspicionThreshold       Int
+  scoreBasedDeclineEnabled Boolean      @default(false)
+  declineThreshold         Int?
+  isActive                 Boolean      @default(false)
+  isSystemInit             Boolean      @default(false)
+  changeReason             String
+  restoredFromPolicyId     String?
+  restoredFromPolicy       RiskPolicy?  @relation("RiskPolicyRestoredFrom", fields: [restoredFromPolicyId], references: [id], onDelete: Restrict)
+  restoredVersions         RiskPolicy[] @relation("RiskPolicyRestoredFrom")
+  createdById              String?
+  createdBy                User?        @relation("RiskPolicyCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt                DateTime     @default(now())
+  activatedAt              DateTime?
+
+  riskAssessments RiskAssessment[]
+  activeState     RiskPolicyState?
+
+  @@index([isActive])
+  @@index([createdAt])
+}
+
+model RiskPolicyState {
+  id             String     @id @default(cuid())
+  singletonKey   String     @unique @default("DEFAULT")
+  activePolicyId String     @unique
+  activePolicy   RiskPolicy @relation(fields: [activePolicyId], references: [id], onDelete: Restrict)
+  updatedAt      DateTime   @updatedAt
 }
 
 model Alert {

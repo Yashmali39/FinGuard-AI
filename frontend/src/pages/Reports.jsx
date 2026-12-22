@@ -41,6 +41,7 @@ export const Reports = () => {
   const [summary, setSummary] = useState(null);
   const [fraudByType, setFraudByType] = useState([]);
   const [analysts, setAnalysts] = useState([]);
+  const [modelPerf, setModelPerf] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -49,19 +50,22 @@ export const Reports = () => {
     setError(null);
     const params = getDateParams(dateRange);
     try {
-      const [sumRes, typeRes, analystRes] = await Promise.all([
+      const [sumRes, typeRes, analystRes, perfRes] = await Promise.all([
         api.get("/reports/summary", { params }),
         api.get("/reports/fraud-by-type", { params }),
         api.get("/reports/analyst-workload", { params }),
+        api.get("/reports/model-performance", { params }),
       ]);
 
       if (sumRes.data.success) setSummary(sumRes.data.data);
       if (typeRes.data.success) setFraudByType(typeRes.data.data || []);
       if (analystRes.data.success) setAnalysts(analystRes.data.data || []);
+      if (perfRes.data.success) setModelPerf(perfRes.data.data);
     } catch (err) {
       setSummary(null);
       setFraudByType([]);
       setAnalysts([]);
+      setModelPerf(null);
       setError(
         err.response?.data?.message || "Failed to generate fraud analytics reports."
       );
@@ -284,7 +288,7 @@ export const Reports = () => {
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <ChartCard
               title="High-Risk Events by Payment Channel"
-              subtitle="Flagged FRAUD predictions grouped across UPI, IMPS, NEFT, RTGS, and CARD channels."
+              subtitle="Policy-declined and legacy high-risk predictions grouped across UPI, IMPS, NEFT, RTGS, and CARD channels."
             >
               <div className="h-64 w-full">
                 {fraudByType.length > 0 ? (
@@ -385,6 +389,195 @@ export const Reports = () => {
               )}
             </ChartCard>
           </div>
+
+          {/* Phase 3: Model & Policy Performance Monitoring (Verified Feedback Only) */}
+          <section className="bg-white border border-[#E7E2DE] rounded-xl p-5 shadow-[0_1px_2px_rgba(31,27,25,0.04)] space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-[#1F1B19]">
+                  Model &amp; Policy Performance Monitoring
+                </h2>
+                <p className="text-xs text-[#78716C] mt-0.5">
+                  Operational REALTIME_SCREENING metrics separating supervised ML classification (verified non-conflicting feedback only), policy recommendations, and actual payment outcomes.
+                </p>
+              </div>
+              <StatusBadge
+                value={
+                  modelPerf?.modelClassificationMetrics?.sufficientFeedback
+                    ? "SUCCESS"
+                    : "UNKNOWN"
+                }
+                label={
+                  modelPerf?.modelClassificationMetrics?.statusMessage ||
+                  "Insufficient verified feedback"
+                }
+              />
+            </div>
+
+            {modelPerf?.biasNotice && (
+              <div className="p-3 rounded-lg bg-[#FEF3C7]/40 border border-[#FDE68A] text-[11px] text-[#78350F]">
+                {modelPerf.biasNotice}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+              {/* 1. Supervised ML Classification */}
+              <div className="p-4 rounded-xl bg-[#FAF8F6] border border-[#E7E2DE] space-y-2">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#78716C]">
+                  1. ML Classification (Verified Feedback)
+                </h3>
+                <div className="space-y-1.5">
+                  <div className="flex justify-between">
+                    <span className="text-[#57534E]">Eligible ML Assessments</span>
+                    <span className="font-mono font-semibold text-[#1F1B19]">
+                      {modelPerf?.mlAssessments ?? 0}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#57534E]">Verified Feedback Coverage</span>
+                    <span className="font-mono font-semibold text-[#1F1B19]">
+                      {modelPerf?.verifiedFeedbackCount ?? 0} (
+                      {modelPerf?.feedbackCoverage !== null &&
+                      modelPerf?.feedbackCoverage !== undefined
+                        ? `${modelPerf.feedbackCoverage}%`
+                        : "Unavailable"}
+                      )
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#57534E]">Confusion (TP / FP / FN / TN)</span>
+                    <span className="font-mono text-[#1F1B19]">
+                      {modelPerf?.confusionMatrix?.truePositives ?? 0} /{" "}
+                      {modelPerf?.confusionMatrix?.falsePositives ?? 0} /{" "}
+                      {modelPerf?.confusionMatrix?.falseNegatives ?? 0} /{" "}
+                      {modelPerf?.confusionMatrix?.trueNegatives ?? 0}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#57534E]">Precision / Recall / F1</span>
+                    <span className="font-mono font-semibold text-[#620902]">
+                      {modelPerf?.modelClassificationMetrics?.precision ?? "—"}% /{" "}
+                      {modelPerf?.modelClassificationMetrics?.recall ?? "—"}% /{" "}
+                      {modelPerf?.modelClassificationMetrics?.f1Score ?? "—"}%
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#57534E]">False-Positive Rate</span>
+                    <span className="font-mono text-[#1F1B19]">
+                      {modelPerf?.modelClassificationMetrics?.falsePositiveRate !== null &&
+                      modelPerf?.modelClassificationMetrics?.falsePositiveRate !== undefined
+                        ? `${modelPerf.modelClassificationMetrics.falsePositiveRate}%`
+                        : "Unavailable"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Risk Policy & Fallback Stats */}
+              <div className="p-4 rounded-xl bg-[#FAF8F6] border border-[#E7E2DE] space-y-2">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#78716C]">
+                  2. Policy Recommendations &amp; Fallback
+                </h3>
+                <div className="space-y-1.5">
+                  <div className="flex justify-between">
+                    <span className="text-[#57534E]">Step-Up Rate</span>
+                    <span className="font-mono font-semibold text-[#B45309]">
+                      {modelPerf?.policyRecommendationStats?.stepUpRate !== null &&
+                      modelPerf?.policyRecommendationStats?.stepUpRate !== undefined
+                        ? `${modelPerf.policyRecommendationStats.stepUpRate}%`
+                        : "Unavailable"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#57534E]">Decline Rate</span>
+                    <span className="font-mono font-semibold text-[#B91C1C]">
+                      {modelPerf?.policyRecommendationStats?.declineRate !== null &&
+                      modelPerf?.policyRecommendationStats?.declineRate !== undefined
+                        ? `${modelPerf.policyRecommendationStats.declineRate}%`
+                        : "Unavailable"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#57534E]">Fallback Evaluations</span>
+                    <span className="font-mono text-[#1F1B19]">
+                      {modelPerf?.fallbackAssessments ?? 0} (
+                      {modelPerf?.fallbackRate ?? "—"}%)
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#57534E]">Excluded Conflicts / Inconclusive</span>
+                    <span className="font-mono text-[#1F1B19]">
+                      {modelPerf?.excludedConflictingFeedbackCount ?? 0} /{" "}
+                      {modelPerf?.excludedInconclusiveFeedbackCount ?? 0}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* 3. Payment Outcomes */}
+              <div className="p-4 rounded-xl bg-[#FAF8F6] border border-[#E7E2DE] space-y-2">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#78716C]">
+                  3. Actual Payment Outcomes (Bank-Reported)
+                </h3>
+                <div className="space-y-1.5">
+                  {Object.entries(modelPerf?.paymentOutcomes || {}).map(([k, v]) => (
+                    <div key={k} className="flex justify-between">
+                      <span className="text-[#57534E]">{k}</span>
+                      <span className="font-mono font-semibold text-[#1F1B19]">{v}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {modelPerf?.byVersion?.length > 0 && (
+              <div className="overflow-x-auto pt-2">
+                <table className="min-w-full divide-y divide-[#F0ECE8] text-left text-xs">
+                  <thead>
+                    <tr className="text-[11px] font-semibold uppercase tracking-wider text-[#78716C]">
+                      <th className="py-2 pr-3">Model / Policy</th>
+                      <th className="py-2 px-3 text-right">ML / Fallback</th>
+                      <th className="py-2 px-3 text-right">Verified</th>
+                      <th className="py-2 px-3 text-right">Precision</th>
+                      <th className="py-2 px-3 text-right">Recall</th>
+                      <th className="py-2 pl-3 text-right">F1</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#F0ECE8]">
+                    {modelPerf.byVersion.map((g, idx) => (
+                      <tr key={`${g.modelVersion}-${g.policyVersion}-${idx}`}>
+                        <td className="py-2 pr-3 font-mono text-[#1F1B19]">
+                          {g.modelVersion} &middot;{" "}
+                          {g.policyVersion ? `Policy v${g.policyVersion}` : "Legacy"}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono text-[#57534E]">
+                          {g.mlAssessments} / {g.fallbackAssessments}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono text-[#1F1B19]">
+                          {g.verifiedFeedbackCount}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono text-[#1F1B19]">
+                          {g.modelClassificationMetrics.precision !== null
+                            ? `${g.modelClassificationMetrics.precision}%`
+                            : "—"}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono text-[#1F1B19]">
+                          {g.modelClassificationMetrics.recall !== null
+                            ? `${g.modelClassificationMetrics.recall}%`
+                            : "—"}
+                        </td>
+                        <td className="py-2 pl-3 text-right font-mono text-[#1F1B19]">
+                          {g.modelClassificationMetrics.f1Score !== null
+                            ? `${g.modelClassificationMetrics.f1Score}%`
+                            : "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
         </>
       )}
     </div>

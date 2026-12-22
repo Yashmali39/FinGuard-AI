@@ -1,0 +1,22 @@
+# FinGuard AI Python ML Inference Service Dependencies (Phase 3)
+# Preserves exact installed versions compatible with ml/models/banking_fraud_pipeline.joblib (Python 3.13.5)
+
+# Core ML Inference & Artifact Deserialization (existing venv)
+joblib==1.5.3
+numpy==2.5.2
+pandas==3.0.5
+scikit-learn==1.9.0
+scipy==1.18.1
+xgboost==3.4.1
+
+# Phase 3 FastAPI Serving & Contract Validation
+fastapi==0.168.4
+uvicorn==0.58.0
+pydantic==2.14.4
+
+# Phase 3 Explainability (TreeSHAP compatible with scikit-learn RandomForestClassifier & numpy 2.5)
+shap==0.54.1
+
+# Testing
+pytest==9.2.0
+httpx==0.28.1

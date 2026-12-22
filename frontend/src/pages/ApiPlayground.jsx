@@ -273,7 +273,7 @@ export const ApiPlayground = () => {
 
             <div>
               <label className="block font-medium text-[#1F1B19] mb-1">
-                Device Type (Required by ML Model)
+                Device Type (API Contract; Desktop/Tablet Degrade Conservatively)
               </label>
               <select
                 value={deviceType}
@@ -409,12 +409,23 @@ export const ApiPlayground = () => {
             {result ? (
               <div className="space-y-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg bg-[#FAF8F6] border border-[#E7E2DE]">
-                  <RiskBadge score={result.riskScore} category={result.riskCategory} />
-                  <div className="flex items-center gap-1.5">
+                  <RiskBadge
+                    score={result.riskScore}
+                    category={result.riskClassification || result.riskCategory}
+                  />
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <StatusBadge value={result.riskClassification || "SUSPECTED"} />
                     <StatusBadge value={result.decision} />
                     {result.isReplay && <StatusBadge value="REPLAY" />}
                   </div>
                 </div>
+
+                {result.isFallback && (
+                  <div className="p-2.5 rounded-lg bg-[#FEF3C7]/60 border border-[#FDE68A] text-[#92400E] text-[11px]">
+                    <strong>Degraded Evaluation Active ({result.evaluationSource}):</strong>{" "}
+                    ML inference bypassed or unavailable; conservative deterministic rules applied.
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-2.5 p-3 rounded-lg bg-[#FAF8F6] border border-[#E7E2DE]">
                   <div>
@@ -430,6 +441,13 @@ export const ApiPlayground = () => {
                     </span>
                   </div>
                   <div>
+                    <span className="text-[#78716C] block">Policy &amp; Schema</span>
+                    <span className="font-mono text-[#1F1B19]">
+                      Policy v{result.policyVersion ?? "—"} &middot;{" "}
+                      {result.featureSchemaVersion || "v1"}
+                    </span>
+                  </div>
+                  <div>
                     <span className="text-[#78716C] block">Processing Time</span>
                     <span className="font-mono text-[#1F1B19]">
                       {result.processingTimeMs} ms
@@ -440,14 +458,51 @@ export const ApiPlayground = () => {
                     <StatusBadge value={result.paymentOutcome} />
                   </div>
                   <div>
-                    <span className="text-[#78716C] block">Confidence</span>
+                    <span className="text-[#78716C] block">Confirmed Fraud</span>
+                    <StatusBadge value={result.verifiedFraudLabel || "UNKNOWN"} />
+                  </div>
+                  <div className="col-span-2">
+                    <span className="text-[#78716C] block">Explanation Status &amp; Confidence</span>
                     <span className="font-mono text-[#1F1B19]">
+                      {result.explanationStatus || "UNAVAILABLE"} &middot;{" "}
                       {result.confidenceAvailable && typeof result.confidence === "number"
                         ? `${(result.confidence * 100).toFixed(1)}%`
-                        : "Unavailable (Deterministic)"}
+                        : "Confidence unavailable (Uncalibrated/Rules)"}
                     </span>
                   </div>
                 </div>
+
+                {result.mlExplanations?.topContributors?.length > 0 && (
+                  <div className="p-3 rounded-lg bg-[#FAF8F6] border border-[#E7E2DE] space-y-1.5">
+                    <span className="font-semibold text-[#1F1B19] block">
+                      SHAP Feature Contributions ({result.mlExplanations.method})
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {result.mlExplanations.topContributors.slice(0, 6).map((c) => (
+                        <div
+                          key={c.feature}
+                          className="flex items-center justify-between px-2 py-1 rounded bg-white border border-[#E7E2DE] text-[11px]"
+                        >
+                          <span className="font-mono text-[#1F1B19] truncate">
+                            {c.feature}
+                          </span>
+                          <span
+                            className={`font-mono font-semibold tabular-nums ${
+                              c.direction === "INCREASES_RISK"
+                                ? "text-[#B91C1C]"
+                                : c.direction === "DECREASES_RISK"
+                                  ? "text-[#15803D]"
+                                  : "text-[#78716C]"
+                            }`}
+                          >
+                            {c.scorePointsContribution > 0 ? "+" : ""}
+                            {c.scorePointsContribution}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 <div className="p-3 rounded-lg bg-[#FAF8F6] border border-[#E7E2DE] space-y-1">
                   <span className="font-semibold text-[#1F1B19] block">

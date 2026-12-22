@@ -17,6 +17,7 @@ import {
   TerminalIcon,
   ActivityLogIcon,
   ClipboardAuditIcon,
+  PolicySlidersIcon,
 } from "../ui/Icons";
 
 export const Sidebar = ({
@@ -61,6 +62,7 @@ export const Sidebar = ({
       label: "Administration",
       items: [
         { name: "Bank Integration", path: "/integration/bank", icon: BuildingBankIcon },
+        { name: "Risk Policy", path: "/integration/policy", icon: PolicySlidersIcon },
         { name: "API Credentials", path: "/integration/credentials", icon: KeyIcon },
         { name: "API Playground", path: "/integration/playground", icon: TerminalIcon },
         { name: "Integration Logs", path: "/integration/logs", icon: ActivityLogIcon },

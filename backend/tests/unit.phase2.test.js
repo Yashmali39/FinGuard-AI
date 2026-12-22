@@ -259,6 +259,7 @@ describe("Phase 2 Unit & Security Verification (No DB Required)", () => {
           {
             amount: 1500,
             transactionType: "UPI",
+            deviceType: "Mobile",
             hour: 12,
             isForeignIp: 0,
             locationMismatch: 0,
@@ -280,6 +281,7 @@ describe("Phase 2 Unit & Security Verification (No DB Required)", () => {
         {
           amount: 1500,
           transactionType: "UPI",
+          deviceType: "Mobile",
           hour: 12,
           velocityLastHour: 0,
           isNewBeneficiary: 0,
@@ -296,20 +298,28 @@ describe("Phase 2 Unit & Security Verification (No DB Required)", () => {
     }
   });
 
-  it("10. Test database guard rejects missing TEST_DATABASE_URL and fin_guard_ai_dev", () => {
+  it("10. Test database guard rejects missing TEST_DATABASE_URL, dev, and Phase 1/2 DBs while permitting fin_guard_ai_phase3_test", () => {
     const prevTestUrl = process.env.TEST_DATABASE_URL;
+    const prevPhase3Url = process.env.PHASE3_TEST_DATABASE_URL;
     delete process.env.TEST_DATABASE_URL;
+    delete process.env.PHASE3_TEST_DATABASE_URL;
     assert.throws(() => assertSafeTestEnvironment(), /TEST_DATABASE_URL is required/);
 
-    process.env.TEST_DATABASE_URL = "postgresql://yashravindramali@localhost:5432/fin_guard_ai_dev";
+    process.env.TEST_DATABASE_URL = "postgresql://yashravindramali@127.0.0.1:5432/fin_guard_ai_dev";
     assert.throws(() => assertSafeTestEnvironment(), /Unsafe test database target/);
 
     process.env.TEST_DATABASE_URL =
-      "postgresql://yashravindramali@localhost:5432/fin_guard_ai_phase2_test";
-    assert.equal(assertSafeTestEnvironment(), "fin_guard_ai_phase2_test");
+      "postgresql://yashravindramali@127.0.0.1:5432/fin_guard_ai_phase2_test";
+    assert.throws(() => assertSafeTestEnvironment(), /Unsafe test database target/);
+
+    process.env.TEST_DATABASE_URL =
+      "postgresql://yashravindramali@127.0.0.1:5432/fin_guard_ai_phase3_test";
+    assert.equal(assertSafeTestEnvironment(), "fin_guard_ai_phase3_test");
 
     if (prevTestUrl === undefined) delete process.env.TEST_DATABASE_URL;
     else process.env.TEST_DATABASE_URL = prevTestUrl;
+    if (prevPhase3Url === undefined) delete process.env.PHASE3_TEST_DATABASE_URL;
+    else process.env.PHASE3_TEST_DATABASE_URL = prevPhase3Url;
   });
 
   it("11. Strict CORS rejects unrecognized browser origins and allows configured origins & non-browser callers", async () => {

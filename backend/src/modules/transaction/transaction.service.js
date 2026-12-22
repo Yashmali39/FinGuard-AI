@@ -68,6 +68,7 @@ const getAllTransactions = async (query) => {
     screeningDecision,
     paymentOutcome,
     riskCategory,
+    riskClassification,
     transactionType,
     ingestionSource,
     includeSandbox = false,
@@ -99,7 +100,13 @@ const getAllTransactions = async (query) => {
   if (status) where.status = status;
   if (screeningDecision) where.screeningDecision = screeningDecision;
   if (paymentOutcome) where.paymentOutcome = paymentOutcome;
-  if (riskCategory) where.riskAssessment = { prediction: riskCategory };
+  if (riskClassification) {
+    where.riskAssessment = { riskClassification };
+  } else if (riskCategory === "LOW_RISK" || riskCategory === "SUSPECTED") {
+    where.riskAssessment = { riskClassification: riskCategory };
+  } else if (riskCategory) {
+    where.riskAssessment = { prediction: riskCategory };
+  }
   if (transactionType) where.transactionType = transactionType;
   if (currency) where.currency = currency;
 

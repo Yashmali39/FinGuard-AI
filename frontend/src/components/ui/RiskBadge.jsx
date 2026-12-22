@@ -8,18 +8,24 @@ export const RiskBadge = ({ score, category }) => {
   }
 
   const numericScore = Number(score);
-  let tier = "LOW";
+  let tier;
   let style = "bg-[#DCFCE7] text-[#15803D] border-[#BBF7D0]";
   let barColor = "bg-[#15803D]";
 
-  if (numericScore >= 71 || category === "FRAUD") {
+  if (category === "FRAUD") {
     tier = "HIGH";
     style = "bg-[#FEE2E2] text-[#B91C1C] border-[#FECACA]";
     barColor = "bg-[#B91C1C]";
-  } else if (numericScore >= 31 || category === "SUSPICIOUS") {
-    tier = "MEDIUM";
+  } else if (numericScore >= 71) {
+    tier = category === "SUSPECTED" ? "HIGH (SUSPECTED)" : "HIGH";
+    style = "bg-[#FFEDD5] text-[#C2410C] border-[#FED7AA]";
+    barColor = "bg-[#C2410C]";
+  } else if (numericScore >= 31 || category === "SUSPICIOUS" || category === "SUSPECTED") {
+    tier = "SUSPECTED";
     style = "bg-[#FEF3C7] text-[#B45309] border-[#FDE68A]";
     barColor = "bg-[#B45309]";
+  } else {
+    tier = category === "LOW_RISK" ? "LOW_RISK" : "LOW";
   }
 
   return (

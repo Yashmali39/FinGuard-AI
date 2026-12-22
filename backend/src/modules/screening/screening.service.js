@@ -7,6 +7,11 @@ import { hashCanonicalPayload } from "../../utils/canonicalJson.js";
 import { generateCaseNumber } from "../../utils/caseNumber.js";
 import { evaluateTransactionFraud } from "../fraud/fraud.service.js";
 import {
+  evaluateAuthoritativeControls,
+  evaluateHybridRiskDecision,
+  getActiveRiskPolicy,
+} from "../policy/policy.service.js";
+import {
   acquireIdempotencySlot,
   finalizeIdempotencyInTx,
   markIdempotencyFailed,
@@ -134,11 +139,20 @@ const formatScreeningResponse = ({
   fraudCase = null,
   processingTimeMs,
   isReplay = false,
+  includeDetailedExplanations = false,
 }) => {
   const details = parseExplanationJson(riskAssessment.explanation);
   const decision = transaction.screeningDecision || details.decision || "APPROVE";
+  const riskClassification =
+    riskAssessment.riskClassification ||
+    details.riskClassification ||
+    (decision === "APPROVE" ? "LOW_RISK" : "SUSPECTED");
+  const modelName =
+    riskAssessment.modelName ||
+    details.modelName ||
+    (details.isFallback ? "deterministic_fallback_rules" : "banking_fraud_rf");
 
-  return {
+  const base = {
     assessmentId: riskAssessment.id,
     screeningId: riskAssessment.id,
     externalTransactionId: transaction.transactionId,
@@ -147,11 +161,15 @@ const formatScreeningResponse = ({
     status: transaction.status,
     decision,
     screeningDecision: decision,
+    riskClassification,
     paymentOutcome: transaction.paymentOutcome,
+    verifiedFraudLabel: "UNKNOWN",
     riskScore: riskAssessment.riskScore,
     riskCategory: riskAssessment.prediction,
     confidence: riskAssessment.confidence ?? null,
-    confidenceAvailable: riskAssessment.confidence !== null && riskAssessment.confidence !== undefined,
+    confidenceAvailable:
+      riskAssessment.confidence !== null && riskAssessment.confidence !== undefined,
+    calibratedProbability: false,
     requiresAuth: decision === "STEP_UP",
     reasonCodes: Array.isArray(details.reasonCodes) ? details.reasonCodes : [],
     indicators: Array.isArray(details.indicators) ? details.indicators : [],
@@ -160,9 +178,17 @@ const formatScreeningResponse = ({
       : [],
     decisionReason: details.explanation || riskAssessment.explanation,
     explanation: details.explanation || riskAssessment.explanation,
+    modelName,
     modelVersion: riskAssessment.modelVersion,
+    featureSchemaVersion:
+      riskAssessment.featureSchemaVersion || details.featureSchemaVersion || null,
+    policyVersion: riskAssessment.policyVersion ?? details.policyVersion ?? null,
     evaluationSource:
       riskAssessment.evaluationSource || (details.isFallback ? "RULES_FALLBACK" : "ML"),
+    explanationStatus:
+      riskAssessment.explanationStatus ||
+      details.explanationStatus ||
+      (details.isFallback ? "UNAVAILABLE_FALLBACK" : "UNAVAILABLE"),
     isFallback: Boolean(details.isFallback),
     isSandbox: Boolean(transaction.isSandbox),
     ingestionSource: transaction.ingestionSource,
@@ -174,6 +200,12 @@ const formatScreeningResponse = ({
     timestamp: transaction.createdAt.toISOString(),
     processingTimeMs,
   };
+
+  if (includeDetailedExplanations && riskAssessment.mlExplanations) {
+    base.mlExplanations = riskAssessment.mlExplanations;
+  }
+
+  return base;
 };
 
 const fetchCommittedTransaction = async (externalTransactionId) => {
@@ -237,6 +269,7 @@ const buildReplayFromCommitted = (committedTx, acceptableRequestHashes, isSandbo
       fraudCase: firstAlert?.fraudCase || null,
       processingTimeMs: 0,
       isReplay: true,
+      includeDetailedExplanations: isSandbox,
     }),
   };
 };
@@ -359,6 +392,8 @@ export const screenTransaction = async (
           return { existingTx: committedTx };
         }
 
+        const activePolicy = await getActiveRiskPolicy(tx);
+
         const [committedAgg, priorTransfersToRecipient] = await Promise.all([
           tx.transaction.aggregate({
             where: {
@@ -425,6 +460,7 @@ export const screenTransaction = async (
 
         return {
           existingTx: null,
+          activePolicy,
           committedVelocityCount: committedAgg._count?._all || 0,
           committedAmountSum: committedAgg._sum?.amount
             ? new Prisma.Decimal(committedAgg._sum.amount)
@@ -499,13 +535,16 @@ export const screenTransaction = async (
       locationMismatch,
     };
 
+    const activePolicy = snapshot.activePolicy;
+    const authoritativeControls = evaluateAuthoritativeControls(validatedBody);
+
     // Execute ML inference / conservative fallback OUTSIDE any DB transaction
     const evaluation = await evaluateFraudFn(features, { unknownIndicators });
 
     if (
       !evaluation ||
-      !["APPROVE", "STEP_UP", "DECLINE"].includes(evaluation.decision) ||
-      typeof evaluation.riskScore !== "number"
+      typeof evaluation.riskScore !== "number" ||
+      !Number.isFinite(evaluation.riskScore)
     ) {
       throw new ApiError(
         503,
@@ -514,7 +553,13 @@ export const screenTransaction = async (
       );
     }
 
-    const screeningDecision = evaluation.decision;
+    const hybrid = evaluateHybridRiskDecision({
+      scoreInfo: evaluation,
+      policy: activePolicy,
+      authoritativeControls,
+    });
+
+    const screeningDecision = hybrid.decision;
     let monitoringStatus = "SCREENED";
     if (screeningDecision === "STEP_UP") {
       monitoringStatus = "UNDER_REVIEW";
@@ -552,14 +597,31 @@ export const screenTransaction = async (
       });
 
       const explanationPayload = JSON.stringify({
-        decision: evaluation.decision,
-        reasonCodes: evaluation.reasonCodes || [],
+        decision: hybrid.decision,
+        riskClassification: hybrid.riskClassification,
+        verifiedFraudLabel: hybrid.verifiedFraudLabel,
+        policyId: activePolicy.id,
+        policyVersion: activePolicy.version,
+        policyThresholds: {
+          suspicionThreshold: activePolicy.suspicionThreshold,
+          scoreBasedDeclineEnabled: activePolicy.scoreBasedDeclineEnabled,
+          declineThreshold: activePolicy.declineThreshold,
+        },
+        policyReasonCodes: hybrid.policyReasonCodes,
+        reasonCodes: hybrid.reasonCodes,
         indicators: evaluation.indicators || [],
         unknownRiskIndicators: evaluation.unknownRiskIndicators || [],
         explanation: evaluation.explanation,
         isFallback: Boolean(evaluation.isFallback),
         evaluationSource:
           evaluation.evaluationSource || (evaluation.isFallback ? "RULES_FALLBACK" : "ML"),
+        explanationStatus:
+          evaluation.explanationStatus || (evaluation.isFallback ? "UNAVAILABLE_FALLBACK" : "UNAVAILABLE"),
+        modelName:
+          evaluation.modelName ||
+          (evaluation.isFallback ? "deterministic_fallback_rules" : "banking_fraud_rf"),
+        featureSchemaVersion: evaluation.featureSchemaVersion || "banking_features_v1.0",
+        rawRiskScore: hybrid.rawRiskScore,
         criticalRuleTriggered: Boolean(evaluation.criticalRuleTriggered),
         concurrentInFlightCount: activeConcurrentSlotsCount,
         featuresUsed: features,
@@ -568,14 +630,25 @@ export const screenTransaction = async (
       const riskAssessment = await tx.riskAssessment.create({
         data: {
           transactionId: transactionRecord.id,
-          riskScore: Math.round(evaluation.riskScore),
-          prediction: evaluation.prediction,
+          riskScore: hybrid.riskScore,
+          prediction: hybrid.prediction,
+          riskClassification: hybrid.riskClassification,
           confidence:
             typeof evaluation.confidence === "number" ? evaluation.confidence : null,
+          modelName:
+            evaluation.modelName ||
+            (evaluation.isFallback ? "deterministic_fallback_rules" : "banking_fraud_rf"),
           modelVersion: evaluation.modelVersion,
+          featureSchemaVersion: evaluation.featureSchemaVersion || "banking_features_v1.0",
+          policyId: activePolicy.id,
+          policyVersion: activePolicy.version,
           evaluationSource:
             evaluation.evaluationSource || (evaluation.isFallback ? "RULES_FALLBACK" : "ML"),
+          explanationStatus:
+            evaluation.explanationStatus ||
+            (evaluation.isFallback ? "UNAVAILABLE_DEGRADED" : "UNAVAILABLE"),
           explanation: explanationPayload,
+          mlExplanations: evaluation.explanations || null,
         },
       });
 
@@ -591,7 +664,7 @@ export const screenTransaction = async (
           orderBy: { role: "asc" },
         });
 
-        const severity = evaluation.riskScore >= 85 ? "CRITICAL" : "HIGH";
+        const severity = hybrid.riskScore >= 85 ? "CRITICAL" : "HIGH";
 
         alertRecord = await tx.alert.create({
           data: {
@@ -611,9 +684,7 @@ export const screenTransaction = async (
             assignedToId: assignee?.id || null,
             priority: severity === "CRITICAL" ? "URGENT" : "HIGH",
             status: "OPEN",
-            description: `Flagged high-risk transaction ${externalTransactionId} (Risk Score: ${Math.round(
-              evaluation.riskScore
-            )}/100): ${evaluation.explanation}`,
+            description: `Flagged high-risk transaction ${externalTransactionId} (Risk Score: ${hybrid.riskScore}/100, Policy v${activePolicy.version}): ${evaluation.explanation}`,
           },
         });
       }
@@ -625,6 +696,7 @@ export const screenTransaction = async (
         fraudCase: fraudCaseRecord,
         processingTimeMs: Date.now() - startedAt,
         isReplay: false,
+        includeDetailedExplanations: isSandbox,
       });
 
       if (slot) {

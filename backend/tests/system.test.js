@@ -11,6 +11,7 @@ import app from "../src/app.js";
 import prisma from "../src/lib/prisma.js";
 import env from "../src/config/env.js";
 import { evaluateTransactionFraud, scoreWithFallbackRules } from "../src/modules/fraud/fraud.service.js";
+import { evaluateHybridRiskDecision } from "../src/modules/policy/policy.service.js";
 
 let server;
 let baseUrl;
@@ -431,7 +432,7 @@ describe("FinGuard AI — Phase 1 Regression & Decoupled Fraud Platform Verifica
     assert.equal(repAnalystRes.status, 200);
   });
 
-  it("13. ML evaluation bridge returns valid risk decision structure", async () => {
+  it("13. ML evaluation bridge and hybrid risk policy produce valid score and decision structure", async () => {
     const result = await evaluateTransactionFraud({
       amount: 1500,
       transactionType: "UPI",
@@ -444,7 +445,19 @@ describe("FinGuard AI — Phase 1 Regression & Decoupled Fraud Platform Verifica
       locationMismatch: 0,
     });
     assert.equal(result.success, true);
-    assert.ok(["APPROVE", "STEP_UP", "DECLINE"].includes(result.decision));
     assert.ok(typeof result.riskScore === "number");
+    assert.ok(typeof result.rawRiskScore === "number");
+    assert.ok(["ML", "RULES_FALLBACK"].includes(result.evaluationSource));
+
+    const policyOutcome = evaluateHybridRiskDecision({
+      scoreInfo: result,
+      policy: {
+        suspicionThreshold: 31,
+        scoreBasedDeclineEnabled: false,
+        declineThreshold: 71,
+      },
+    });
+    assert.ok(["APPROVE", "STEP_UP", "DECLINE"].includes(policyOutcome.decision));
+    assert.ok(["LOW_RISK", "SUSPECTED"].includes(policyOutcome.riskClassification));
   });
 });

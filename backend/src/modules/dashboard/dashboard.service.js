@@ -101,10 +101,19 @@ const dashboardSummary = async (query = {}) => {
       _count: { _all: true },
     }),
     prisma.riskAssessment.count({
-      where: { ...riskWhere, prediction: "FRAUD" },
+      where: {
+        OR: [{ prediction: "FRAUD" }, { transaction: { screeningDecision: "DECLINE" } }],
+        transaction: operationalTxWhere,
+      },
     }),
     prisma.riskAssessment.count({
-      where: { ...riskWhere, prediction: "SUSPICIOUS" },
+      where: {
+        prediction: "SUSPICIOUS",
+        transaction: {
+          ...operationalTxWhere,
+          OR: [{ screeningDecision: { not: "DECLINE" } }, { screeningDecision: null }],
+        },
+      },
     }),
     prisma.riskAssessment.count({
       where: { ...riskWhere, prediction: "SAFE" },
@@ -245,7 +254,7 @@ const dashboardSummary = async (query = {}) => {
 const fraudTrends = async (query = {}) => {
   const createdAtRange = buildDateFilter(query);
   const conditions = [
-    Prisma.sql`r.prediction = 'FRAUD'`,
+    Prisma.sql`(r.prediction = 'FRAUD' OR t."screeningDecision" = 'DECLINE')`,
     Prisma.sql`t."isSandbox" = false`,
   ];
 

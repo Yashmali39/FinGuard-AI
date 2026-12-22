@@ -157,7 +157,8 @@ export const transactionQuerySchema = z.object({
   paymentOutcome: z
     .enum(["UNKNOWN", "PENDING", "SETTLED", "CANCELLED", "DECLINED"])
     .optional(),
-  riskCategory: z.enum(["SAFE", "SUSPICIOUS", "FRAUD"]).optional(),
+  riskCategory: z.enum(["SAFE", "SUSPICIOUS", "FRAUD", "LOW_RISK", "SUSPECTED"]).optional(),
+  riskClassification: z.enum(["LOW_RISK", "SUSPECTED"]).optional(),
   transactionType: z
     .enum(["UPI", "IMPS", "NEFT", "RTGS", "CARD"])
     .optional(),

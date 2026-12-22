@@ -344,9 +344,11 @@ export const Transactions = () => {
             className="px-3 py-2 bg-[#FAF8F6] border border-[#E7E2DE] rounded-lg text-xs text-[#1F1B19] focus:bg-white focus:border-[#620902] focus:outline-none"
           >
             <option value="">All Risk Tiers</option>
-            <option value="SAFE">Low Risk (Safe)</option>
-            <option value="SUSPICIOUS">Medium Risk (Suspicious)</option>
-            <option value="FRAUD">High Risk (Flagged)</option>
+            <option value="LOW_RISK">Low Risk (Phase 3)</option>
+            <option value="SUSPECTED">Suspected (Phase 3)</option>
+            <option value="SAFE">Low Risk (Legacy Safe)</option>
+            <option value="SUSPICIOUS">Medium Risk (Legacy Suspicious)</option>
+            <option value="FRAUD">High Risk (Legacy Flagged)</option>
           </select>
 
           <label htmlFor="tx-decision-filter" className="sr-only">
@@ -643,40 +645,127 @@ export const Transactions = () => {
                 {selectedTx.riskAssessment && (
                   <RiskBadge
                     score={selectedTx.riskAssessment.riskScore}
-                    category={selectedTx.riskAssessment.prediction}
+                    category={
+                      selectedTx.riskAssessment.riskClassification ||
+                      selectedTx.riskAssessment.prediction
+                    }
                   />
                 )}
               </div>
 
               {selectedTx.riskAssessment ? (
                 <div className="space-y-3 text-xs">
-                  <div className="flex flex-wrap gap-4 text-[#57534E]">
-                    <span>
-                      Classification:{" "}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-[#57534E]">
+                    <div>
+                      <span className="block text-[11px] text-[#78716C]">Risk Classification</span>
                       <strong className="text-[#1F1B19]">
-                        {selectedTx.riskAssessment.prediction}
+                        {selectedTx.riskAssessment.riskClassification ||
+                          selectedTx.riskAssessment.prediction}
                       </strong>
-                    </span>
-                    <span>
-                      Confidence:{" "}
+                    </div>
+                    <div>
+                      <span className="block text-[11px] text-[#78716C]">Recommendation</span>
+                      <strong className="text-[#1F1B19]">
+                        {selectedTx.screeningDecision || "N/A"}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block text-[11px] text-[#78716C]">Evaluation Method</span>
+                      <strong className="font-mono text-[#1F1B19]">
+                        {selectedTx.riskAssessment.evaluationSource || "ML"}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block text-[11px] text-[#78716C]">Model &amp; Schema</span>
+                      <strong className="font-mono text-[#620902]">
+                        {selectedTx.riskAssessment.modelVersion}
+                        {selectedTx.riskAssessment.featureSchemaVersion
+                          ? ` (${selectedTx.riskAssessment.featureSchemaVersion})`
+                          : ""}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block text-[11px] text-[#78716C]">Policy Version</span>
+                      <strong className="font-mono text-[#1F1B19]">
+                        {selectedTx.riskAssessment.policyVersion
+                          ? `v${selectedTx.riskAssessment.policyVersion}`
+                          : "Legacy pre-Phase 3"}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block text-[11px] text-[#78716C]">Confidence</span>
                       <strong className="text-[#1F1B19] tabular-nums">
                         {selectedTx.riskAssessment.confidence !== null &&
                         selectedTx.riskAssessment.confidence !== undefined
                           ? `${(selectedTx.riskAssessment.confidence * 100).toFixed(1)}%`
-                          : "Unavailable (Deterministic rules)"}
+                          : "Unavailable (Uncalibrated / Rules)"}
                       </strong>
-                    </span>
-                    <span>
-                      Model:{" "}
-                      <strong className="font-mono text-[#620902]">
-                        {selectedTx.riskAssessment.modelVersion}
-                      </strong>
-                    </span>
+                    </div>
                   </div>
+
+                  {parsedExplanation?.reasonCodes?.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {parsedExplanation.reasonCodes.map((code) => (
+                        <span
+                          key={code}
+                          className="px-1.5 py-0.5 rounded bg-white border border-[#E7E2DE] font-mono text-[10px] text-[#620902]"
+                        >
+                          {code}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {selectedTx.riskAssessment.mlExplanations?.topContributors?.length > 0 ? (
+                    <div className="bg-[#FAF8F6] p-3.5 rounded-lg border border-[#E7E2DE] space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="font-medium text-[#1F1B19]">
+                          Model Feature Attributions (TreeSHAP Probability Space)
+                        </p>
+                        <span className="font-mono text-[10px] text-[#78716C]">
+                          Base {selectedTx.riskAssessment.mlExplanations.baseValue} &middot;{" "}
+                          {selectedTx.riskAssessment.mlExplanations.latencyMs} ms
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {selectedTx.riskAssessment.mlExplanations.topContributors
+                          .slice(0, 6)
+                          .map((c) => (
+                            <div
+                              key={c.feature}
+                              className="flex items-center justify-between px-2 py-1 rounded bg-white border border-[#E7E2DE]"
+                            >
+                              <span className="font-mono text-[#1F1B19]">
+                                {c.feature}={String(c.value)}
+                              </span>
+                              <span
+                                className={`font-mono font-semibold tabular-nums ${
+                                  c.direction === "INCREASES_RISK"
+                                    ? "text-[#B91C1C]"
+                                    : c.direction === "DECREASES_RISK"
+                                      ? "text-[#15803D]"
+                                      : "text-[#78716C]"
+                                }`}
+                              >
+                                {c.scorePointsContribution > 0 ? "+" : ""}
+                                {c.scorePointsContribution} pts
+                              </span>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="bg-[#FAF8F6] p-3 rounded-lg border border-[#E7E2DE] text-[#78716C]">
+                      ML feature attributions:{" "}
+                      <span className="font-mono text-[#1F1B19]">
+                        {selectedTx.riskAssessment.explanationStatus || "Unavailable"}
+                      </span>
+                    </div>
+                  )}
 
                   <div className="bg-[#FAF8F6] p-3.5 rounded-lg border border-[#E7E2DE]">
                     <p className="font-medium text-[#1F1B19] mb-1">
-                      Assessment Rationale
+                      Assessment &amp; Policy Rationale
                     </p>
                     {parsedExplanation?.indicators?.length > 0 ? (
                       <ul className="space-y-1 list-disc list-inside text-[#57534E]">

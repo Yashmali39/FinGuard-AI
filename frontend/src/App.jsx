@@ -10,6 +10,7 @@ import { Cases } from "./pages/Cases";
 import { Users } from "./pages/Users";
 import { Reports } from "./pages/Reports";
 import { BankIntegration } from "./pages/BankIntegration";
+import { RiskPolicy } from "./pages/RiskPolicy";
 import { ApiCredentials } from "./pages/ApiCredentials";
 import { ApiPlayground } from "./pages/ApiPlayground";
 import { IntegrationLogs } from "./pages/IntegrationLogs";
@@ -103,6 +104,14 @@ function App() {
             element={
               <ProtectedRoute requiredRole="ADMIN">
                 <BankIntegration />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/integration/policy"
+            element={
+              <ProtectedRoute requiredRole="ADMIN">
+                <RiskPolicy />
               </ProtectedRoute>
             }
           />

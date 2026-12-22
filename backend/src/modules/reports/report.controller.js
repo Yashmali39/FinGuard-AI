@@ -24,3 +24,13 @@ export const getAnalystWorkload = asyncHandler(async (req, res) => {
     data,
   });
 });
+
+export const getModelPerformance = asyncHandler(async (req, res) => {
+  const data = await reportService.getModelPerformanceReport(
+    req.validatedQuery || req.query
+  );
+  res.status(200).json({
+    success: true,
+    data,
+  });
+});

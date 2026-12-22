@@ -46,7 +46,7 @@ Human operator JWTs (`POST /api/v1/auth/login`) are **not** accepted on machine-
 | `senderToken` | Yes | Tokenized sender identifier stored in `Transaction.senderAccountNumber` |
 | `receiverToken` | Yes | Tokenized receiver identifier stored in `Transaction.receiverAccountNumber` |
 | `occurredAt` | Yes | ISO-8601 timestamp; drives deterministic ML `hour` |
-| `deviceType` | Yes | `Mobile \| Desktop \| Tablet` (explicitly validated for ML model compatibility) |
+| `deviceType` | Yes | External API accepts `Mobile \| Desktop \| Tablet`. The frozen Phase 3 RF model supports `ATM \| Mobile \| POS \| Web`; external `Desktop`/`Tablet` requests route cleanly through conservative degraded evaluation (`MODEL_FEATURE_UNSUPPORTED_CATEGORY`) without silent remapping or `0` substitution. |
 | `deviceId` | No | Stored as `null` when omitted (never fabricated) |
 | `ipAddress` | No | Stored as `null` when omitted |
 | `location` | No | `{ city?, state?, country? }`; stored as `null` when omitted |
@@ -91,18 +91,25 @@ curl -X POST "http://localhost:3000/api/v1/screening/evaluate" \
     "assessmentId": "cm...",
     "externalTransactionId": "BANK-TXN-10001",
     "referenceNumber": "REF-...",
-    "status": "SCREENED",
-    "decision": "APPROVE",
-    "screeningDecision": "APPROVE",
+    "status": "UNDER_REVIEW",
+    "decision": "STEP_UP",
+    "screeningDecision": "STEP_UP",
+    "riskClassification": "SUSPECTED",
     "paymentOutcome": "UNKNOWN",
-    "riskScore": 14,
-    "riskCategory": "SAFE",
-    "requiresAuth": false,
-    "reasonCodes": [],
+    "verifiedFraudLabel": "UNKNOWN",
+    "riskScore": 48,
+    "riskCategory": "SUSPICIOUS",
+    "calibratedProbability": false,
+    "requiresAuth": true,
+    "reasonCodes": ["VERIFICATION_FIRST_STEP_UP"],
     "indicators": [],
-    "explanation": "Transaction behavior conforms to legitimate historical patterns.",
+    "explanation": "Top ML risk drivers: amount (+18.2 pts)",
+    "modelName": "banking_fraud_rf",
     "modelVersion": "banking_fraud_v1.0",
+    "featureSchemaVersion": "banking_features_v1.0",
+    "policyVersion": 1,
     "evaluationSource": "ML",
+    "explanationStatus": "AVAILABLE",
     "isFallback": false,
     "isSandbox": false,
     "isReplay": false,
@@ -111,6 +118,12 @@ curl -X POST "http://localhost:3000/api/v1/screening/evaluate" \
   }
 }
 ```
+
+### Phase 3 Hybrid Policy & Degraded Behavior
+
+- **Default Verification-First Policy (`v1`):** `suspicionThreshold = 31`, `scoreBasedDeclineEnabled = false`, `declineThreshold = 71`. Scores `0–30` classify as `LOW_RISK -> APPROVE`, while `31–100` classify as `SUSPECTED -> STEP_UP` (even high scores such as `95/100` recommend verification rather than automatic decline unless an admin enables score-based decline or a critical deterministic fallback safeguard triggers).
+- **Verified Fraud Independence:** Even when `DECLINE` is issued (`scoreBasedDeclineEnabled = true` or critical fallback safeguard), `verifiedFraudLabel` remains `UNKNOWN` and `riskCategory` uses `SUSPICIOUS` rather than claiming confirmed fraud.
+- **ML Readiness (`/health/ready`) vs Degraded Fallback:** Database + active `RiskPolicy` readiness are checked independently from Python FastAPI readiness. When FastAPI is unreachable or incompatible, critical deterministic safety rules (`amount >= 500000`, `velocity >= 5`, or foreign IP + new beneficiary + `amount > 50000`) retain decline protection (`CRITICAL_FALLBACK_SAFEGUARD`).
 
 ### Idempotency & Retry Guidance
 

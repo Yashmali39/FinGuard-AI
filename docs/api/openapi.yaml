@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
-  title: FinGuard AI — Banking Integration API (Phase 2)
-  version: 2.0.0
+  title: FinGuard AI — Banking Integration API (Phase 3)
+  version: 3.0.0
   description: >
     Self-hosted, single-bank transaction fraud screening, payment outcome reconciliation,
     and verified fraud feedback API. Current environment is locked to SANDBOX.
@@ -94,9 +94,12 @@ components:
             referenceNumber: { type: string }
             status: { type: string, enum: ["SCREENED", "UNDER_REVIEW", "REJECTED"] }
             decision: { type: string, enum: ["APPROVE", "STEP_UP", "DECLINE"] }
+            riskClassification: { type: string, enum: ["LOW_RISK", "SUSPECTED"] }
             paymentOutcome: { type: string, enum: ["UNKNOWN"] }
+            verifiedFraudLabel: { type: string, enum: ["UNKNOWN"] }
             riskScore: { type: integer, minimum: 0, maximum: 100 }
             riskCategory: { type: string, enum: ["SAFE", "SUSPICIOUS", "FRAUD"] }
+            calibratedProbability: { type: boolean, example: false }
             confidence: { type: number, nullable: true }
             confidenceAvailable: { type: boolean }
             requiresAuth: { type: boolean }
@@ -104,10 +107,14 @@ components:
             indicators: { type: array, items: { type: string } }
             unknownRiskIndicators: { type: array, items: { type: string } }
             explanation: { type: string }
+            modelName: { type: string }
             modelVersion: { type: string }
+            featureSchemaVersion: { type: string }
+            policyVersion: { type: integer, nullable: true }
             evaluationSource:
               type: string
               enum: ["ML", "RULES_FALLBACK", "CONSERVATIVE_DEGRADED_RULES"]
+            explanationStatus: { type: string }
             isFallback: { type: boolean }
             isSandbox: { type: boolean }
             isReplay: { type: boolean }

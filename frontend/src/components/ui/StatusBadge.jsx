@@ -60,6 +60,10 @@ const VARIANT_STYLES = {
   ERROR: "bg-[#FEE2E2] text-[#B91C1C] border-[#FECACA]",
   CONFIRMED_LEGITIMATE: "bg-[#DCFCE7] text-[#15803D] border-[#BBF7D0]",
   INCONCLUSIVE: "bg-[#F5F5F4] text-[#57534E] border-[#E7E2DE]",
+  LOW_RISK: "bg-[#DCFCE7] text-[#15803D] border-[#BBF7D0]",
+  SUSPECTED: "bg-[#FEF3C7] text-[#B45309] border-[#FDE68A]",
+  ML: "bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]",
+  RULES_FALLBACK: "bg-[#FFEDD5] text-[#C2410C] border-[#FED7AA]",
 };
 
 const DOT_STYLES = {

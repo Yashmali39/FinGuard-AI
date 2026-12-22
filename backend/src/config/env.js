@@ -69,6 +69,7 @@ const env = {
   DEFAULT_ADMIN_PASSWORD: process.env.DEFAULT_ADMIN_PASSWORD,
   ML_SERVICE_URL: (process.env.ML_SERVICE_URL || "http://127.0.0.1:5001").replace(/\/+$/, ""),
   ML_REQUEST_TIMEOUT_MS: parsePositiveInt(process.env.ML_REQUEST_TIMEOUT_MS, 2000),
+  ML_INTERNAL_TOKEN: process.env.ML_INTERNAL_TOKEN ? process.env.ML_INTERNAL_TOKEN.trim() || null : null,
   SCREENING_HOUR_TIMEZONE: process.env.SCREENING_HOUR_TIMEZONE || "Asia/Kolkata",
   RATE_LIMIT_WINDOW_MS: parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60_000),
   RATE_LIMIT_SCREENING_MAX: parsePositiveInt(process.env.RATE_LIMIT_SCREENING_MAX, 120),
