@@ -356,8 +356,14 @@ export const evaluateHybridRiskDecision = ({
     apiRiskScore = Math.max(effectiveSuspicionThreshold, policy.declineThreshold - 1);
   }
 
+  const baseSignals = Array.isArray(scoreInfo.signalReasonCodes)
+    ? scoreInfo.signalReasonCodes
+    : Array.isArray(scoreInfo.reasonCodes)
+      ? scoreInfo.reasonCodes
+      : [];
+
   const combinedReasonCodes = Array.from(
-    new Set([...(scoreInfo.reasonCodes || []), ...policyReasonCodes])
+    new Set([...baseSignals, ...policyReasonCodes])
   );
 
   return {

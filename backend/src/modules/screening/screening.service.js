@@ -186,26 +186,79 @@ export const buildExternalExplanationText = ({
   return `${sourcePrefix} (${tierLabel} -> ${decision}): Evaluated under active single-bank risk policy.`;
 };
 
+export const EXTERNAL_SCREENING_RESPONSE_ALLOWLIST = Object.freeze([
+  "assessmentId",
+  "screeningId",
+  "externalTransactionId",
+  "transactionId",
+  "referenceNumber",
+  "status",
+  "decision",
+  "screeningDecision",
+  "riskClassification",
+  "paymentOutcome",
+  "verifiedFraudLabel",
+  "riskScore",
+  "riskCategory",
+  "confidence",
+  "confidenceAvailable",
+  "calibratedProbability",
+  "requiresAuth",
+  "reasonCodes",
+  "indicators",
+  "unknownRiskIndicators",
+  "decisionReason",
+  "explanation",
+  "modelName",
+  "modelVersion",
+  "featureSchemaVersion",
+  "policyVersion",
+  "evaluationSource",
+  "explanationStatus",
+  "isFallback",
+  "isSandbox",
+  "ingestionSource",
+  "isReplay",
+  "isDuplicate",
+  "alertId",
+  "caseNumber",
+  "evaluatedAt",
+  "timestamp",
+  "processingTimeMs",
+]);
+
 export const sanitizeExternalScreeningResponse = (body) => {
   if (!body || typeof body !== "object") return body;
 
-  const cleaned = { ...body };
-  delete cleaned.mlExplanations;
-  delete cleaned.explanations;
-  delete cleaned.featuresUsed;
-  delete cleaned.rawRiskScore;
+  const allowlisted = {};
+  for (const field of EXTERNAL_SCREENING_RESPONSE_ALLOWLIST) {
+    if (field in body) {
+      allowlisted[field] = body[field];
+    }
+  }
+
+  const decision = allowlisted.decision || allowlisted.screeningDecision || "APPROVE";
+  const riskClassification = allowlisted.riskClassification || allowlisted.riskCategory;
+  const reasonCodes = Array.isArray(allowlisted.reasonCodes) ? allowlisted.reasonCodes : [];
+  const evaluationSource =
+    allowlisted.evaluationSource || (allowlisted.isFallback ? "RULES_FALLBACK" : "ML");
 
   const safeText = buildExternalExplanationText({
-    decision: cleaned.decision || cleaned.screeningDecision || "APPROVE",
-    riskClassification: cleaned.riskClassification || cleaned.riskCategory,
-    reasonCodes: cleaned.reasonCodes,
-    evaluationSource: cleaned.evaluationSource || (cleaned.isFallback ? "RULES_FALLBACK" : "ML"),
+    decision,
+    riskClassification,
+    reasonCodes,
+    evaluationSource,
   });
 
-  cleaned.decisionReason = safeText;
-  cleaned.explanation = safeText;
-  cleaned.verifiedFraudLabel = cleaned.verifiedFraudLabel || "UNKNOWN";
-  return cleaned;
+  allowlisted.reasonCodes = reasonCodes;
+  allowlisted.indicators = [];
+  allowlisted.unknownRiskIndicators = Array.isArray(allowlisted.unknownRiskIndicators)
+    ? allowlisted.unknownRiskIndicators
+    : [];
+  allowlisted.decisionReason = safeText;
+  allowlisted.explanation = safeText;
+  allowlisted.verifiedFraudLabel = allowlisted.verifiedFraudLabel || "UNKNOWN";
+  return allowlisted;
 };
 
 const formatScreeningResponse = ({
@@ -638,6 +691,7 @@ export const screenTransaction = async (
     const evaluation = await evaluateFraudFn(features, {
       unknownIndicators,
       policy: activePolicy,
+      authoritativeControls,
     });
 
     if (

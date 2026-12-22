@@ -18,6 +18,8 @@ import {
   evaluateTransactionFraud,
   scoreWithFallbackRules,
   checkMlServiceHealth,
+  isValidPhase3MlResult,
+  CANONICAL_ML_FEATURE_ORDER,
   SUPPORTED_ML_FEATURE_SCHEMA_VERSIONS,
 } from "../src/modules/fraud/fraud.service.js";
 import { computeConfusionMetrics } from "../src/modules/reports/report.service.js";
@@ -26,7 +28,10 @@ import {
   evaluateHybridRiskDecision,
   getActiveRiskPolicy,
 } from "../src/modules/policy/policy.service.js";
-import { screenTransaction } from "../src/modules/screening/screening.service.js";
+import {
+  screenTransaction,
+  EXTERNAL_SCREENING_RESPONSE_ALLOWLIST,
+} from "../src/modules/screening/screening.service.js";
 import { flushIntegrationRequestLogs } from "../src/modules/audit/audit.service.js";
 
 let server;
@@ -1659,5 +1664,546 @@ describe("FinGuard AI — Phase 3 ML Architecture, FastAPI & Hybrid Policy Verif
       },
     });
     assert.equal(restoreDefault.status, 201);
+  });
+
+  it("P3-R01: Prevents contradictory intermediate policy reason codes across all fallback paths and replays", async () => {
+    const suffix = Date.now();
+    const cred = await prisma.apiCredential.findFirst({ where: { status: "ACTIVE" } });
+    assert.ok(cred);
+
+    // 1) Standalone default-scored fallback re-evaluated against active threshold 15 must NOT leak LOW_RISK_BELOW_SUSPICION_THRESHOLD
+    const intermediateScored = scoreWithFallbackRules({
+      amount: 1000,
+      transactionType: "UPI",
+      hour: 12,
+      velocityLastHour: 1, // base 5 + 10 = 15
+      amountSumLastHour: 0,
+      isNewBeneficiary: 0,
+      deviceType: "Mobile",
+      isForeignIp: 0,
+      locationMismatch: 0,
+    });
+    assert.equal(intermediateScored.decision, "APPROVE"); // under default 31
+
+    const reEvaluated = evaluateHybridRiskDecision({
+      scoreInfo: intermediateScored,
+      policy: { suspicionThreshold: 15, scoreBasedDeclineEnabled: false, declineThreshold: null },
+    });
+    assert.equal(reEvaluated.decision, "STEP_UP");
+    assert.ok(reEvaluated.reasonCodes.includes("VERIFICATION_FIRST_STEP_UP"));
+    assert.equal(reEvaluated.reasonCodes.includes("LOW_RISK_BELOW_SUSPICION_THRESHOLD"), false);
+
+    // 2) Active suspicionThreshold = 15 via full screening flow + ML unreachable
+    await activateNewRiskPolicy(
+      {
+        name: "R01 Threshold 15 Policy",
+        suspicionThreshold: 15,
+        scoreBasedDeclineEnabled: false,
+        declineThreshold: null,
+        changeReason: `P3-R01 check 15 (${suffix})`,
+      },
+      adminUser
+    );
+
+    // Seed 1 prior transaction in [occurredAt - 60m, occurredAt] so velocityLastHour = 1 -> fallback score = 15
+    const sender15 = `R01-S15-${suffix}`;
+    await screenTransaction(
+      {
+        externalTransactionId: `R01-PRE15-${suffix}`,
+        amount: "100.00",
+        currency: "INR",
+        transactionType: "UPI",
+        senderToken: sender15,
+        receiverToken: `R01-R0-${suffix}`,
+        occurredAt: "2026-12-10T11:30:00Z",
+        deviceType: "Mobile",
+        context: { isForeignIp: false, locationMismatch: false },
+      },
+      {
+        isSandbox: false,
+        idempotencyKey: `r01-pre15-${suffix}`,
+        serviceCredential: cred,
+        evaluateFraudFn: (feats, opts) =>
+          evaluateTransactionFraud(feats, { ...opts, mlServiceUrl: "http://127.0.0.1:1" }),
+      }
+    );
+
+    const req15Body = {
+      externalTransactionId: `R01-CUR15-${suffix}`,
+      amount: "1000.00",
+      currency: "INR",
+      transactionType: "UPI",
+      senderToken: sender15,
+      receiverToken: `R01-R0-${suffix}`,
+      occurredAt: "2026-12-10T12:00:00Z",
+      deviceType: "Mobile",
+      context: { isForeignIp: false, locationMismatch: false },
+    };
+    const res15 = await screenTransaction(req15Body, {
+      isSandbox: false,
+      idempotencyKey: `r01-cur15-${suffix}`,
+      serviceCredential: cred,
+      evaluateFraudFn: (feats, opts) =>
+        evaluateTransactionFraud(feats, { ...opts, mlServiceUrl: "http://127.0.0.1:1" }),
+    });
+    assert.equal(res15.riskScore, 15);
+    assert.equal(res15.decision, "STEP_UP");
+    assert.ok(res15.reasonCodes.includes("VERIFICATION_FIRST_STEP_UP"));
+    assert.ok(res15.reasonCodes.includes("ML_UNREACHABLE"));
+    assert.equal(res15.reasonCodes.includes("LOW_RISK_BELOW_SUSPICION_THRESHOLD"), false);
+
+    const saved15 = await prisma.riskAssessment.findUnique({ where: { id: res15.assessmentId } });
+    const saved15Json = JSON.parse(saved15.explanation);
+    assert.deepEqual(saved15Json.policyReasonCodes, ["VERIFICATION_FIRST_STEP_UP"]);
+    assert.equal(saved15Json.reasonCodes.includes("LOW_RISK_BELOW_SUSPICION_THRESHOLD"), false);
+
+    const replay15 = await screenTransaction(req15Body, {
+      isSandbox: false,
+      idempotencyKey: `r01-cur15-${suffix}`,
+      serviceCredential: cred,
+    });
+    assert.equal(replay15.isReplay, true);
+    assert.equal(replay15.reasonCodes.includes("LOW_RISK_BELOW_SUSPICION_THRESHOLD"), false);
+
+    // 3) Active suspicionThreshold=31, scoreBasedDeclineEnabled=true, declineThreshold=71, fallback score=75 -> DECLINE
+    // Must NEVER emit VERIFICATION_FIRST_STEP_UP across ML unavailable, timeout, incompatible contract, Desktop, or missing context
+    await activateNewRiskPolicy(
+      {
+        name: "R01 Decline 71 Policy",
+        suspicionThreshold: 31,
+        scoreBasedDeclineEnabled: true,
+        declineThreshold: 71,
+        changeReason: `P3-R01 check 71 (${suffix})`,
+      },
+      adminUser
+    );
+
+    let mockMode = "timeout";
+    const mlTimeoutOrBadMock = http.createServer((req, res) => {
+      if (req.url === "/predict") {
+        if (mockMode === "bad_contract") {
+          req.resume();
+          req.on("end", () => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ success: true, evaluationSource: "ML", riskScore: 10 }));
+          });
+        } else {
+          // timeout mode: stall body
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.write('{"success":');
+        }
+      }
+    });
+    await new Promise((r) => mlTimeoutOrBadMock.listen(0, "127.0.0.1", r));
+
+    try {
+      const mockUrl = `http://127.0.0.1:${mlTimeoutOrBadMock.address().port}`;
+      // Base features giving score 5 + 30 (>=150k) + 25 (hour 3 >20k) + 20 (locationMismatch) = 80 (no critical safeguard)
+      const base75Plus = {
+        amount: "150000.00",
+        currency: "INR",
+        transactionType: "UPI",
+        receiverToken: `R01-REC-${suffix}`,
+        occurredAt: "2026-12-09T21:30:00Z", // 03:00 Asia/Kolkata
+      };
+
+      const scenarios = [
+        {
+          label: "ml_unavailable",
+          body: {
+            ...base75Plus,
+            externalTransactionId: `R01-DEC-UNAVAIL-${suffix}`,
+            senderToken: `R01-S-U-${suffix}`,
+            deviceType: "Mobile",
+            context: { isForeignIp: false, locationMismatch: true },
+          },
+          opts: { mlServiceUrl: "http://127.0.0.1:1" },
+          expectedReason: "ML_UNREACHABLE",
+        },
+        {
+          label: "ml_timeout",
+          body: {
+            ...base75Plus,
+            externalTransactionId: `R01-DEC-TMO-${suffix}`,
+            senderToken: `R01-S-T-${suffix}`,
+            deviceType: "Mobile",
+            context: { isForeignIp: false, locationMismatch: true },
+          },
+          opts: { mlServiceUrl: mockUrl, mlRequestTimeoutMs: 50 },
+          expectedReason: "ML_TIMEOUT",
+        },
+        {
+          label: "unsupported_category",
+          body: {
+            ...base75Plus,
+            externalTransactionId: `R01-DEC-DESK-${suffix}`,
+            senderToken: `R01-S-D-${suffix}`,
+            deviceType: "Desktop",
+            context: { isForeignIp: false, locationMismatch: true },
+          },
+          opts: { mlServiceUrl: mockUrl },
+          expectedReason: "MODEL_FEATURE_UNSUPPORTED_CATEGORY",
+        },
+        {
+          label: "missing_context",
+          body: {
+            ...base75Plus,
+            externalTransactionId: `R01-DEC-MISS-${suffix}`,
+            senderToken: `R01-S-M-${suffix}`,
+            deviceType: "Mobile",
+          },
+          opts: { mlServiceUrl: mockUrl },
+          expectedReason: "UNKNOWN_RISK_CONTEXT",
+        },
+      ];
+
+      for (const sc of scenarios) {
+        const res = await screenTransaction(sc.body, {
+          isSandbox: false,
+          idempotencyKey: `r01-${sc.label}-${suffix}`,
+          serviceCredential: cred,
+          evaluateFraudFn: (feats, opts) =>
+            evaluateTransactionFraud(feats, { ...opts, ...sc.opts }),
+        });
+        assert.equal(res.decision, "DECLINE", `${sc.label} must DECLINE`);
+        assert.ok(
+          res.reasonCodes.includes("POLICY_SCORE_DECLINE_THRESHOLD"),
+          `${sc.label} should include POLICY_SCORE_DECLINE_THRESHOLD`
+        );
+        assert.ok(
+          res.reasonCodes.includes(sc.expectedReason),
+          `${sc.label} should retain ${sc.expectedReason}`
+        );
+        assert.equal(
+          res.reasonCodes.includes("VERIFICATION_FIRST_STEP_UP"),
+          false,
+          `${sc.label} must NOT leak VERIFICATION_FIRST_STEP_UP`
+        );
+        assert.equal(
+          res.reasonCodes.includes("SUSPECTED_STEP_UP_BAND"),
+          false,
+          `${sc.label} must NOT leak SUSPECTED_STEP_UP_BAND`
+        );
+      }
+
+      // Incompatible ML contract directly through evaluateTransactionFraud
+      mockMode = "bad_contract";
+      const badMlDirect = await evaluateTransactionFraud(
+        {
+          amount: 150000,
+          transactionType: "UPI",
+          hour: 3,
+          velocityLastHour: 0,
+          amountSumLastHour: 0,
+          isNewBeneficiary: 0,
+          deviceType: "Mobile",
+          isForeignIp: 0,
+          locationMismatch: 1,
+        },
+        {
+          mlServiceUrl: mockUrl,
+          mlInternalToken: null,
+          policy: { suspicionThreshold: 31, scoreBasedDeclineEnabled: true, declineThreshold: 71 },
+        }
+      );
+      assert.equal(badMlDirect.decision, "DECLINE");
+      assert.ok(badMlDirect.reasonCodes.includes("ML_INCOMPATIBLE_CONTRACT"));
+      assert.ok(badMlDirect.reasonCodes.includes("POLICY_SCORE_DECLINE_THRESHOLD"));
+      assert.equal(badMlDirect.reasonCodes.includes("VERIFICATION_FIRST_STEP_UP"), false);
+    } finally {
+      mlTimeoutOrBadMock.close();
+    }
+
+    // Restore clean default verification-first policy
+    await activateNewRiskPolicy(
+      {
+        name: "Default Sandbox Verification-First Policy",
+        suspicionThreshold: 31,
+        scoreBasedDeclineEnabled: false,
+        declineThreshold: 71,
+        changeReason: `Restore default after P3-R01 (${suffix})`,
+      },
+      adminUser
+    );
+  });
+
+  it("P3-R02: Strictly validates canonical feature ordering, probability-raw consistency, and Python rounding boundaries", async () => {
+    const makeValidMl = (overrides = {}) => ({
+      success: true,
+      riskScore: 42,
+      rawRiskScore: 42.15,
+      fraudProbability: 0.4215,
+      modelName: "banking_fraud_rf",
+      modelVersion: "banking_fraud_v1.0",
+      featureSchemaVersion: "banking_features_v1.0",
+      evaluationSource: "ML",
+      explanationStatus: "AVAILABLE",
+      evaluationMetadata: {
+        adapterId: "banking_rf_v1",
+        featureOrdering: [...CANONICAL_ML_FEATURE_ORDER],
+      },
+      ...overrides,
+    });
+
+    // Valid canonical ordering passes
+    assert.equal(isValidPhase3MlResult(makeValidMl()), true);
+
+    // Reversed feature ordering rejected
+    assert.equal(
+      isValidPhase3MlResult(
+        makeValidMl({
+          evaluationMetadata: {
+            adapterId: "banking_rf_v1",
+            featureOrdering: [...CANONICAL_ML_FEATURE_ORDER].reverse(),
+          },
+        })
+      ),
+      false
+    );
+
+    // Duplicate feature names (same length 9) rejected
+    const dupOrder = [...CANONICAL_ML_FEATURE_ORDER];
+    dupOrder[8] = "amount";
+    assert.equal(
+      isValidPhase3MlResult(
+        makeValidMl({
+          evaluationMetadata: { adapterId: "banking_rf_v1", featureOrdering: dupOrder },
+        })
+      ),
+      false
+    );
+
+    // Incorrect feature name rejected
+    const wrongOrder = [...CANONICAL_ML_FEATURE_ORDER];
+    wrongOrder[4] = "amountSum60m";
+    assert.equal(
+      isValidPhase3MlResult(
+        makeValidMl({
+          evaluationMetadata: { adapterId: "banking_rf_v1", featureOrdering: wrongOrder },
+        })
+      ),
+      false
+    );
+
+    // Material prob vs rawScore mismatch: Probability 0.31 with rawScore 30.96 -> REJECTED
+    assert.equal(
+      isValidPhase3MlResult(
+        makeValidMl({
+          fraudProbability: 0.31,
+          rawRiskScore: 30.96,
+          riskScore: 31,
+        })
+      ),
+      false
+    );
+
+    // Integer vs rawScore mismatch: rawScore 31 with integer riskScore 30 -> REJECTED
+    assert.equal(
+      isValidPhase3MlResult(
+        makeValidMl({
+          fraudProbability: 0.31,
+          rawRiskScore: 31,
+          riskScore: 30,
+        })
+      ),
+      false
+    );
+
+    // Valid Python banker's rounding boundaries -> ACCEPTED and routed consistently by hybrid policy
+    // 1) fraudProbability=0.305, rawRiskScore=30.5 -> Python round(30.5) = 30
+    const boundaryLow = makeValidMl({
+      fraudProbability: 0.305,
+      rawRiskScore: 30.5,
+      riskScore: 30,
+    });
+    assert.equal(isValidPhase3MlResult(boundaryLow), true);
+    assert.equal(
+      evaluateHybridRiskDecision({
+        scoreInfo: boundaryLow,
+        policy: { suspicionThreshold: 31, scoreBasedDeclineEnabled: false, declineThreshold: 71 },
+      }).decision,
+      "APPROVE"
+    );
+
+    // 2) fraudProbability=0.315, rawRiskScore=31.5 -> Python round(31.5) = 32
+    const boundaryHigh = makeValidMl({
+      fraudProbability: 0.315,
+      rawRiskScore: 31.5,
+      riskScore: 32,
+    });
+    assert.equal(isValidPhase3MlResult(boundaryHigh), true);
+    assert.equal(
+      evaluateHybridRiskDecision({
+        scoreInfo: boundaryHigh,
+        policy: { suspicionThreshold: 31, scoreBasedDeclineEnabled: false, declineThreshold: 71 },
+      }).decision,
+      "STEP_UP"
+    );
+
+    // 3) Suspicion threshold boundary: rawScore 30.9999 (< 31) with integer 31 -> accepted & clamped APPROVE
+    const justBelowSusp = makeValidMl({
+      fraudProbability: 0.309999,
+      rawRiskScore: 30.9999,
+      riskScore: 31,
+    });
+    assert.equal(isValidPhase3MlResult(justBelowSusp), true);
+    const suspDecision = evaluateHybridRiskDecision({
+      scoreInfo: justBelowSusp,
+      policy: { suspicionThreshold: 31, scoreBasedDeclineEnabled: false, declineThreshold: 71 },
+    });
+    assert.equal(suspDecision.decision, "APPROVE");
+    assert.equal(suspDecision.riskScore, 30);
+
+    // 4) Decline threshold boundary: rawScore 70.6 (< 71) with integer 71 -> accepted & clamped STEP_UP
+    const justBelowDecline = makeValidMl({
+      fraudProbability: 0.706,
+      rawRiskScore: 70.6,
+      riskScore: 71,
+    });
+    assert.equal(isValidPhase3MlResult(justBelowDecline), true);
+    const decDecision = evaluateHybridRiskDecision({
+      scoreInfo: justBelowDecline,
+      policy: { suspicionThreshold: 31, scoreBasedDeclineEnabled: true, declineThreshold: 71 },
+    });
+    assert.equal(decDecision.decision, "STEP_UP");
+    assert.equal(decDecision.riskScore, 70);
+
+    // End-to-end bridge test: invalid probability-raw mismatch routes through deterministic fallback
+    const badBridgeSrv = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify(
+          makeValidMl({
+            fraudProbability: 0.31,
+            rawRiskScore: 30.96,
+            riskScore: 31,
+          })
+        )
+      );
+    });
+    await new Promise((r) => badBridgeSrv.listen(0, "127.0.0.1", r));
+    try {
+      const bridgeRes = await evaluateTransactionFraud(
+        {
+          amount: 1500,
+          transactionType: "UPI",
+          hour: 13,
+          velocityLastHour: 0,
+          amountSumLastHour: 0,
+          isNewBeneficiary: 0,
+          deviceType: "Mobile",
+          isForeignIp: 0,
+          locationMismatch: 0,
+        },
+        { mlServiceUrl: `http://127.0.0.1:${badBridgeSrv.address().port}` }
+      );
+      assert.equal(bridgeRes.evaluationSource, "RULES_FALLBACK");
+      assert.ok(bridgeRes.reasonCodes.includes("ML_INCOMPATIBLE_CONTRACT"));
+    } finally {
+      badBridgeSrv.close();
+    }
+  });
+
+  it("P3-R03: Enforces explicit external response allowlist on fresh and historical cached replays without altering DB records", async () => {
+    const suffix = Date.now();
+    const cred = await prisma.apiCredential.findFirst({ where: { status: "ACTIVE" } });
+    assert.ok(cred);
+
+    const allowlistSet = new Set(EXTERNAL_SCREENING_RESPONSE_ALLOWLIST);
+    const body = {
+      externalTransactionId: `R03-EXT-${suffix}`,
+      amount: "250000.00",
+      currency: "INR",
+      transactionType: "UPI",
+      senderToken: `R03-S-${suffix}`,
+      receiverToken: `R03-R-${suffix}`,
+      occurredAt: "2026-12-10T02:00:00Z",
+      deviceType: "Mobile",
+      context: { isForeignIp: true, locationMismatch: true },
+    };
+
+    // 1) Fresh external request
+    const fresh = await screenTransaction(body, {
+      isSandbox: false,
+      idempotencyKey: `r03-k1-${suffix}`,
+      serviceCredential: cred,
+      evaluateFraudFn: (feats, opts) =>
+        evaluateTransactionFraud(feats, { ...opts, mlServiceUrl: "http://127.0.0.1:1" }),
+    });
+    for (const key of Object.keys(fresh)) {
+      assert.ok(allowlistSet.has(key), `Unexpected fresh external key: ${key}`);
+    }
+    assert.deepEqual(fresh.indicators, []);
+
+    // 2) Corrupt cached IdempotencyRecord with historical unexpected internal fields & indicators
+    const idemRow = await prisma.idempotencyRecord.findFirst({
+      where: { externalTransactionId: body.externalTransactionId },
+    });
+    assert.ok(idemRow);
+    const dirtyHistoricalCache = {
+      ...idemRow.responseBody,
+      mlExplanations: { method: "TREESHAP", baseValue: 0.5, topContributors: [{ feature: "amount" }] },
+      explanations: { internal: true },
+      baseValue: 0.500074,
+      reconstructionError: 0.000001,
+      topContributors: [{ feature: "amount", contribution: 0.25 }],
+      featureValues: { amount: 250000 },
+      featuresUsed: { amount: 250000, velocityLastHour: 0 },
+      rawRiskScore: 85.42,
+      fraudProbability: 0.8542,
+      policyThresholds: { suspicionThreshold: 31 },
+      internalMetadata: { worker: "node-1" },
+      indicators: ["Internal rule signal: High transaction value ₹2,50,000"],
+      explanation: "Top ML risk drivers: amount (+25.0 pts)",
+      decisionReason: "Top ML risk drivers: amount (+25.0 pts)",
+    };
+
+    await prisma.idempotencyRecord.update({
+      where: { id: idemRow.id },
+      data: { responseBody: dirtyHistoricalCache },
+    });
+
+    // Replay same key -> allowlist strips every unexpected field & suppresses indicators
+    const replay = await screenTransaction(body, {
+      isSandbox: false,
+      idempotencyKey: `r03-k1-${suffix}`,
+      serviceCredential: cred,
+    });
+    for (const key of Object.keys(replay)) {
+      assert.ok(allowlistSet.has(key), `Unexpected replayed external key: ${key}`);
+    }
+    assert.deepEqual(replay.indicators, []);
+    assert.equal(replay.baseValue, undefined);
+    assert.equal(replay.reconstructionError, undefined);
+    assert.equal(replay.topContributors, undefined);
+    assert.equal(replay.featureValues, undefined);
+    assert.equal(replay.featuresUsed, undefined);
+    assert.equal(replay.rawRiskScore, undefined);
+    assert.equal(replay.fraudProbability, undefined);
+    assert.equal(replay.policyThresholds, undefined);
+    assert.equal(replay.mlExplanations, undefined);
+    assert.equal(replay.internalMetadata, undefined);
+    assert.equal(replay.explanation.includes("Top ML risk drivers"), false);
+    assert.equal(/\(\+?-?\d+(\.\d+)?\s*pts\)/i.test(replay.explanation), false);
+    assert.equal(replay.assessmentId, fresh.assessmentId);
+    assert.equal(replay.decision, fresh.decision);
+    assert.equal(replay.riskScore, fresh.riskScore);
+    assert.equal(replay.modelVersion, fresh.modelVersion);
+    assert.equal(replay.policyVersion, fresh.policyVersion);
+
+    // Secondary-key replay also adheres strictly to allowlist
+    const replay2 = await screenTransaction(body, {
+      isSandbox: false,
+      idempotencyKey: `r03-k2-${suffix}`,
+      serviceCredential: cred,
+    });
+    for (const key of Object.keys(replay2)) {
+      assert.ok(allowlistSet.has(key), `Unexpected secondary replay key: ${key}`);
+    }
+    assert.deepEqual(replay2.indicators, []);
+
+    // Confirm historical DB record itself was NOT modified by replay sanitization
+    const afterIdemRow = await prisma.idempotencyRecord.findUnique({ where: { id: idemRow.id } });
+    assert.equal(afterIdemRow.responseBody.rawRiskScore, 85.42);
   });
 });

@@ -349,7 +349,7 @@ export const Dashboard = () => {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             <ChartCard
               title="High-Risk Flagged Activity"
-              subtitle="Daily volume of transactions classified as FRAUD by ML inference or fallback rules."
+              subtitle="Daily volume of declined transactions and legacy fraud predictions."
               className="lg:col-span-5"
             >
               <div className="h-64 w-full">
