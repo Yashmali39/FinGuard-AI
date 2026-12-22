@@ -2068,37 +2068,112 @@ describe("FinGuard AI — Phase 3 ML Architecture, FastAPI & Hybrid Policy Verif
     assert.equal(decDecision.decision, "STEP_UP");
     assert.equal(decDecision.riskScore, 70);
 
-    // End-to-end bridge test: invalid probability-raw mismatch routes through deterministic fallback
+    // Tight serialization tolerance checks (0.000100001 & 0.500050001)
+    // INVALID: probability 0.310004 vs rawRiskScore 30.9999 (delta 0.0005 > 0.000100001)
+    assert.equal(
+      isValidPhase3MlResult(
+        makeValidMl({
+          fraudProbability: 0.310004,
+          rawRiskScore: 30.9999,
+          riskScore: 31,
+        })
+      ),
+      false
+    );
+
+    // INVALID: probability 0.710004 vs rawRiskScore 70.9999 (delta 0.0005 > 0.000100001)
+    assert.equal(
+      isValidPhase3MlResult(
+        makeValidMl({
+          fraudProbability: 0.710004,
+          rawRiskScore: 70.9999,
+          riskScore: 71,
+        })
+      ),
+      false
+    );
+
+    // INVALID: probability 0.304999, rawRiskScore 30.4999, riskScore 31 (delta 0.5001 > 0.500050001)
+    assert.equal(
+      isValidPhase3MlResult(
+        makeValidMl({
+          fraudProbability: 0.304999,
+          rawRiskScore: 30.4999,
+          riskScore: 31,
+        })
+      ),
+      false
+    );
+
+    // VALID: probability 0.310004, rawRiskScore 31.0004, riskScore 31
+    assert.equal(
+      isValidPhase3MlResult(
+        makeValidMl({
+          fraudProbability: 0.310004,
+          rawRiskScore: 31.0004,
+          riskScore: 31,
+        })
+      ),
+      true
+    );
+
+    // VALID: probability 0.710004, rawRiskScore 71.0004, riskScore 71
+    assert.equal(
+      isValidPhase3MlResult(
+        makeValidMl({
+          fraudProbability: 0.710004,
+          rawRiskScore: 71.0004,
+          riskScore: 71,
+        })
+      ),
+      true
+    );
+
+    // End-to-end bridge test: narrow serialization mismatch (0.310004 vs 30.9999) triggers ML_INCOMPATIBLE_CONTRACT fallback
+    let bridgeMode = "coarse_mismatch";
     const badBridgeSrv = http.createServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify(
-          makeValidMl({
-            fraudProbability: 0.31,
-            rawRiskScore: 30.96,
-            riskScore: 31,
-          })
+          bridgeMode === "tight_mismatch"
+            ? makeValidMl({
+                fraudProbability: 0.310004,
+                rawRiskScore: 30.9999,
+                riskScore: 31,
+              })
+            : makeValidMl({
+                fraudProbability: 0.31,
+                rawRiskScore: 30.96,
+                riskScore: 31,
+              })
         )
       );
     });
     await new Promise((r) => badBridgeSrv.listen(0, "127.0.0.1", r));
     try {
-      const bridgeRes = await evaluateTransactionFraud(
-        {
-          amount: 1500,
-          transactionType: "UPI",
-          hour: 13,
-          velocityLastHour: 0,
-          amountSumLastHour: 0,
-          isNewBeneficiary: 0,
-          deviceType: "Mobile",
-          isForeignIp: 0,
-          locationMismatch: 0,
-        },
-        { mlServiceUrl: `http://127.0.0.1:${badBridgeSrv.address().port}` }
-      );
+      const sampleBridgeFeats = {
+        amount: 1500,
+        transactionType: "UPI",
+        hour: 13,
+        velocityLastHour: 0,
+        amountSumLastHour: 0,
+        isNewBeneficiary: 0,
+        deviceType: "Mobile",
+        isForeignIp: 0,
+        locationMismatch: 0,
+      };
+      const bridgeRes = await evaluateTransactionFraud(sampleBridgeFeats, {
+        mlServiceUrl: `http://127.0.0.1:${badBridgeSrv.address().port}`,
+      });
       assert.equal(bridgeRes.evaluationSource, "RULES_FALLBACK");
       assert.ok(bridgeRes.reasonCodes.includes("ML_INCOMPATIBLE_CONTRACT"));
+
+      bridgeMode = "tight_mismatch";
+      const tightRes = await evaluateTransactionFraud(sampleBridgeFeats, {
+        mlServiceUrl: `http://127.0.0.1:${badBridgeSrv.address().port}`,
+      });
+      assert.equal(tightRes.evaluationSource, "RULES_FALLBACK");
+      assert.ok(tightRes.reasonCodes.includes("ML_INCOMPATIBLE_CONTRACT"));
     } finally {
       badBridgeSrv.close();
     }

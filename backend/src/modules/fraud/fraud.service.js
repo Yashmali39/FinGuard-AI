@@ -283,18 +283,20 @@ export const isValidPhase3MlResult = (mlResult) => {
   }
 
   // Tight consistency between Python-serialized fraudProbability (6dp) and rawRiskScore (4dp):
-  // max theoretical serialization delta is 0.0001 points; allow 0.001 margin while rejecting
-  // material mismatches such as prob=0.31 vs rawRiskScore=30.96 (delta=0.04).
-  if (Math.abs(mlResult.fraudProbability * 100 - mlResult.rawRiskScore) > 0.001) {
+  // max combined serialization delta is 0.0001 points plus float epsilon (0.000100001).
+  if (Math.abs(mlResult.fraudProbability * 100 - mlResult.rawRiskScore) > 0.000100001) {
     return false;
   }
 
   // Integer riskScore must match Python round(fraud_prob * 100.0) without material divergence
-  // (tolerates valid exact-half / float-boundary rounding up to 0.5001, rejects |31 - 30| = 1.0).
+  // (tolerates valid exact-half / 4dp boundary rounding up to 0.500050001, rejects 30.4999 -> 31).
   const validBoundaryInteger =
     mlResult.riskScore === Math.floor(mlResult.rawRiskScore) ||
     mlResult.riskScore === Math.ceil(mlResult.rawRiskScore);
-  if (!validBoundaryInteger || Math.abs(mlResult.rawRiskScore - mlResult.riskScore) > 0.5001) {
+  if (
+    !validBoundaryInteger ||
+    Math.abs(mlResult.rawRiskScore - mlResult.riskScore) > 0.500050001
+  ) {
     return false;
   }
 
