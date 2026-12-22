@@ -39,6 +39,10 @@ except Exception:  # pragma: no cover - optional runtime isolation
 
 logger = logging.getLogger("finguard.ml.adapter.rf")
 
+# Maximum acceptable absolute probability discrepancy between RandomForest.predict_proba
+# and TreeSHAP baseline + sum(feature contributions) before rejecting the explanation.
+SHAP_RECONSTRUCTION_TOLERANCE = 1e-4
+
 
 def compute_file_sha256(file_path: Path) -> str:
     hasher = hashlib.sha256()
@@ -264,33 +268,79 @@ class BankingRandomForestAdapter(BaseModelAdapter):
 
             raw_shap = self._explainer.shap_values(transformed)
             if isinstance(raw_shap, np.ndarray) and raw_shap.ndim == 3:
+                if self._fraud_class_idx >= raw_shap.shape[2]:
+                    logger.warning("SHAP fraud class index out of range; preserving valid prediction.")
+                    return ("FAILED", None)
                 shap_vec = raw_shap[0, :, self._fraud_class_idx]
             elif isinstance(raw_shap, list):
+                if self._fraud_class_idx >= len(raw_shap):
+                    logger.warning("SHAP class list index out of range; preserving valid prediction.")
+                    return ("FAILED", None)
                 shap_vec = np.asarray(raw_shap[self._fraud_class_idx])[0]
             else:
-                shap_vec = np.asarray(raw_shap)[0]
+                arr = np.asarray(raw_shap)
+                if arr.ndim != 2 or arr.shape[0] < 1:
+                    logger.warning("Incompatible SHAP array dimensions; preserving valid prediction.")
+                    return ("FAILED", None)
+                shap_vec = arr[0]
+
+            shap_vec = np.asarray(shap_vec, dtype=float).reshape(-1)
+            if len(transformed_names) != len(shap_vec):
+                logger.warning(
+                    "SHAP dimension mismatch (%d names vs %d contributions); preserving valid prediction.",
+                    len(transformed_names),
+                    len(shap_vec),
+                )
+                return ("FAILED", None)
 
             expected_val = self._explainer.expected_value
             if hasattr(expected_val, "__len__"):
+                if self._fraud_class_idx >= len(expected_val):
+                    logger.warning("SHAP expected_value index out of range; preserving valid prediction.")
+                    return ("FAILED", None)
                 base_val = float(expected_val[self._fraud_class_idx])
             else:
                 base_val = float(expected_val)
 
+            if not math.isfinite(base_val) or not (0.0 <= base_val <= 1.0):
+                logger.warning("Non-finite or out-of-range SHAP base value; preserving valid prediction.")
+                return ("FAILED", None)
+
             grouped_contribs: dict[str, float] = {feat: 0.0 for feat in FEATURE_ORDER}
             for col_name, val in zip(transformed_names, shap_vec):
                 contrib = float(val)
+                if not math.isfinite(contrib):
+                    logger.warning("Non-finite SHAP contribution for '%s'; preserving valid prediction.", col_name)
+                    return ("FAILED", None)
                 if col_name.startswith("num__"):
                     src = col_name[len("num__"):]
-                    if src in grouped_contribs:
-                        grouped_contribs[src] += contrib
+                    if src not in grouped_contribs:
+                        logger.warning("Unmapped SHAP numeric feature '%s'; preserving valid prediction.", col_name)
+                        return ("FAILED", None)
+                    grouped_contribs[src] += contrib
                 elif col_name.startswith("cat__transactionType_"):
                     grouped_contribs["transactionType"] += contrib
                 elif col_name.startswith("cat__deviceType_"):
                     grouped_contribs["deviceType"] += contrib
+                else:
+                    logger.warning("Unmapped SHAP transformed feature '%s'; preserving valid prediction.", col_name)
+                    return ("FAILED", None)
 
             total_shap = sum(grouped_contribs.values())
             reconstructed_prob = base_val + total_shap
             reconstruction_err = abs(fraud_probability - reconstructed_prob)
+            if (
+                not math.isfinite(reconstructed_prob)
+                or not math.isfinite(reconstruction_err)
+                or reconstruction_err > SHAP_RECONSTRUCTION_TOLERANCE
+            ):
+                logger.warning(
+                    "SHAP reconstruction error %.6g exceeded tolerance %.6g; preserving valid prediction.",
+                    reconstruction_err,
+                    SHAP_RECONSTRUCTION_TOLERANCE,
+                )
+                return ("FAILED", None)
+
             explain_latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
             items = []

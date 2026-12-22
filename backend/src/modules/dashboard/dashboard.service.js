@@ -116,7 +116,13 @@ const dashboardSummary = async (query = {}) => {
       },
     }),
     prisma.riskAssessment.count({
-      where: { ...riskWhere, prediction: "SAFE" },
+      where: {
+        prediction: "SAFE",
+        transaction: {
+          ...operationalTxWhere,
+          OR: [{ screeningDecision: { not: "DECLINE" } }, { screeningDecision: null }],
+        },
+      },
     }),
     prisma.fraudCase.count({
       where: {
@@ -271,7 +277,7 @@ const fraudTrends = async (query = {}) => {
     SELECT
       TO_CHAR(DATE(t."createdAt"), 'YYYY-MM-DD') AS date,
       COUNT(*)::int AS "fraudCount",
-      COUNT(*) FILTER (WHERE r.prediction = 'FRAUD')::int AS "highRiskCount"
+      COUNT(*)::int AS "highRiskCount"
     FROM "Transaction" t
     INNER JOIN "RiskAssessment" r
       ON t.id = r."transactionId"

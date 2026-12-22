@@ -106,7 +106,13 @@ export const getExecutiveReport = async (query = {}) => {
       },
     }),
     prisma.riskAssessment.count({
-      where: { prediction: "SAFE", transaction: operationalWhere },
+      where: {
+        prediction: "SAFE",
+        transaction: {
+          ...operationalWhere,
+          OR: [{ screeningDecision: { not: "DECLINE" } }, { screeningDecision: null }],
+        },
+      },
     }),
     prisma.alert.count({ where: alertWhere }),
     prisma.alert.count({ where: { ...alertWhere, status: "OPEN" } }),
@@ -250,6 +256,26 @@ export const getAnalystWorkload = async (query = {}) => {
 const safeRatePercent = (num, denom) =>
   denom > 0 ? Number(((num / denom) * 100).toFixed(2)) : null;
 
+export const computeConfusionMetrics = ({ tp = 0, fp = 0, fn = 0, tn = 0 } = {}) => {
+  const verifiedFeedbackCount = tp + fp + fn + tn;
+  const precision = safeRatePercent(tp, tp + fp);
+  const recall = safeRatePercent(tp, tp + fn);
+  const f1Denominator = 2 * tp + fp + fn;
+  const f1Score =
+    f1Denominator > 0 ? Number((((2 * tp) / f1Denominator) * 100).toFixed(2)) : null;
+  const falsePositiveRate = safeRatePercent(fp, fp + tn);
+  const sufficientFeedback = verifiedFeedbackCount > 0 && tp + fn > 0 && fp + tn > 0;
+
+  return {
+    verifiedFeedbackCount,
+    precision,
+    recall,
+    f1Score,
+    falsePositiveRate,
+    sufficientFeedback,
+  };
+};
+
 const computeGroupMetrics = (rows) => {
   let mlCount = 0;
   let fallbackCount = 0;
@@ -323,15 +349,14 @@ const computeGroupMetrics = (rows) => {
     else tn += 1;
   }
 
-  const verifiedFeedbackCount = tp + fp + fn + tn;
-  const precision = safeRatePercent(tp, tp + fp);
-  const recall = safeRatePercent(tp, tp + fn);
-  const f1Score =
-    precision !== null && recall !== null && precision + recall > 0
-      ? Number(((2 * precision * recall) / (precision + recall)).toFixed(2))
-      : null;
-  const falsePositiveRate = safeRatePercent(fp, fp + tn);
-  const sufficientFeedback = verifiedFeedbackCount > 0 && tp + fn > 0 && fp + tn > 0;
+  const {
+    verifiedFeedbackCount,
+    precision,
+    recall,
+    f1Score,
+    falsePositiveRate,
+    sufficientFeedback,
+  } = computeConfusionMetrics({ tp, fp, fn, tn });
 
   return {
     totalEligibleAssessments: mlCount + fallbackCount,

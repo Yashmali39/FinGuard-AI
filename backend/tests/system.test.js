@@ -193,7 +193,10 @@ describe("FinGuard AI — Phase 1 Regression & Decoupled Fraud Platform Verifica
       locationMismatch: 1,
     });
     assert.equal(scored.decision, "DECLINE");
-    assert.equal(scored.prediction, "FRAUD");
+    // Phase 3 business policy (P3-A02): DECLINE maps legacy prediction to SUSPICIOUS, never confirmed FRAUD
+    assert.equal(scored.prediction, "SUSPICIOUS");
+    assert.equal(scored.riskClassification, "SUSPECTED");
+    assert.equal(scored.verifiedFraudLabel, "UNKNOWN");
     assert.equal(scored.isFallback, true);
     assert.ok(scored.riskScore >= 71);
     assert.ok(scored.indicators.length > 0);

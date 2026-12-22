@@ -12,20 +12,29 @@ export const RiskBadge = ({ score, category }) => {
   let style = "bg-[#DCFCE7] text-[#15803D] border-[#BBF7D0]";
   let barColor = "bg-[#15803D]";
 
-  if (category === "FRAUD") {
-    tier = "HIGH";
+  // Authoritative stored classification always overrides static numerical bands (P3-A07)
+  if (category === "LOW_RISK" || category === "SAFE") {
+    tier = category === "LOW_RISK" ? "LOW_RISK" : "LOW";
+    style = "bg-[#DCFCE7] text-[#15803D] border-[#BBF7D0]";
+    barColor = "bg-[#15803D]";
+  } else if (category === "SUSPECTED" || category === "SUSPICIOUS") {
+    tier = category;
+    style = "bg-[#FEF3C7] text-[#B45309] border-[#FDE68A]";
+    barColor = "bg-[#B45309]";
+  } else if (category === "FRAUD") {
+    tier = "HIGH (LEGACY)";
     style = "bg-[#FEE2E2] text-[#B91C1C] border-[#FECACA]";
     barColor = "bg-[#B91C1C]";
   } else if (numericScore >= 71) {
-    tier = category === "SUSPECTED" ? "HIGH (SUSPECTED)" : "HIGH";
+    tier = "HIGH BAND";
     style = "bg-[#FFEDD5] text-[#C2410C] border-[#FED7AA]";
     barColor = "bg-[#C2410C]";
-  } else if (numericScore >= 31 || category === "SUSPICIOUS" || category === "SUSPECTED") {
-    tier = "SUSPECTED";
+  } else if (numericScore >= 31) {
+    tier = "MID BAND";
     style = "bg-[#FEF3C7] text-[#B45309] border-[#FDE68A]";
     barColor = "bg-[#B45309]";
   } else {
-    tier = category === "LOW_RISK" ? "LOW_RISK" : "LOW";
+    tier = "LOW BAND";
   }
 
   return (

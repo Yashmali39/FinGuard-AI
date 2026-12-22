@@ -54,7 +54,7 @@ Human operator JWTs (`POST /api/v1/auth/login`) are **not** accepted on machine-
 
 **Prohibited Fields:** `paymentOutcome`, `password`, `otp`, `cvv`, `cvc`, `cardNumber`, `pan`, `pin`, `balance`, `accountBalance`, `apiSecret`, `settlementStatus`, `context.isNewBeneficiary`.
 
-**Server-Derived Features & Concurrency Policy:** `velocityLastHour`, `amountSumLastHour`, and `isNewBeneficiary` are computed server-side using committed `REALTIME_SCREENING` records (attempted screenings, not settled payments) within the event-time window `[occurredAt - 60m, occurredAt)`, strictly excluding `LEGACY_PHASE1`, `HISTORICAL_IMPORT`, and `SANDBOX_PLAYGROUND`. Active non-expired `PROCESSING` idempotency leases for distinct transaction IDs from the same `senderToken` are included to account for concurrent bursts without double-counting retries or holding DB locks during ML calls.
+**Server-Derived Features & Concurrency Policy:** `velocityLastHour`, `amountSumLastHour`, and `isNewBeneficiary` are computed server-side using committed `REALTIME_SCREENING` records (attempted screenings, not settled payments) within the inclusive event-time window `[occurredAt - 60 minutes, occurredAt]`, excluding the current transaction itself and strictly excluding `LEGACY_PHASE1`, `HISTORICAL_IMPORT`, and `SANDBOX_PLAYGROUND`. Inside a short read-only `REPEATABLE READ` PostgreSQL snapshot, active non-expired `PROCESSING` idempotency leases for distinct transaction IDs from the same `senderToken` are deduplicated and included (while already-committed transactions are excluded from lease aggregates to prevent double-counting) without holding DB locks across ML calls.
 
 **Fallback & Confidence Semantics:** When `RULES_FALLBACK_V1` or `CONSERVATIVE_DEGRADED_V1` is used, `confidence` is `null` (`confidenceAvailable: false`) instead of an uncalibrated rule probability.
 
@@ -101,9 +101,9 @@ curl -X POST "http://localhost:3000/api/v1/screening/evaluate" \
     "riskCategory": "SUSPICIOUS",
     "calibratedProbability": false,
     "requiresAuth": true,
-    "reasonCodes": ["VERIFICATION_FIRST_STEP_UP"],
+    "reasonCodes": ["VERIFICATION_FIRST_STEP_UP", "UNUSUAL_AMOUNT"],
     "indicators": [],
-    "explanation": "Top ML risk drivers: amount (+18.2 pts)",
+    "explanation": "Automated ML risk screening (SUSPECTED -> STEP_UP): Configured risk policy recommends additional customer verification; Transaction amount exceeds typical baseline thresholds.",
     "modelName": "banking_fraud_rf",
     "modelVersion": "banking_fraud_v1.0",
     "featureSchemaVersion": "banking_features_v1.0",
@@ -121,9 +121,11 @@ curl -X POST "http://localhost:3000/api/v1/screening/evaluate" \
 
 ### Phase 3 Hybrid Policy & Degraded Behavior
 
-- **Default Verification-First Policy (`v1`):** `suspicionThreshold = 31`, `scoreBasedDeclineEnabled = false`, `declineThreshold = 71`. Scores `0–30` classify as `LOW_RISK -> APPROVE`, while `31–100` classify as `SUSPECTED -> STEP_UP` (even high scores such as `95/100` recommend verification rather than automatic decline unless an admin enables score-based decline or a critical deterministic fallback safeguard triggers).
+- **Default Verification-First Policy (`v1`):** `suspicionThreshold = 31`, `scoreBasedDeclineEnabled = false`, `declineThreshold = 71` (inactive decline threshold may also be `null`). ML scores `0–30` classify as `LOW_RISK -> APPROVE`, while `31–100` classify as `SUSPECTED -> STEP_UP` (even high scores such as `95/100` recommend verification rather than automatic decline unless an admin enables score-based decline or a critical deterministic fallback safeguard triggers).
+- **Conservative Fallback & Degraded Policy:** Deterministic fallback applies `effectiveSuspicionThreshold = Math.min(31, activePolicy.suspicionThreshold)` so relaxing `suspicionThreshold` (e.g. to `60`) never downgrades fallback scores `>= 31` into `APPROVE` (`CONSERVATIVE_FALLBACK_STEP_UP_FLOOR`). Unconditional score-based fallback decline (`>= 71`) has been removed; fallback `DECLINE` requires one of the three critical safeguards (`amount >= 500000`, `velocityLastHour >= 5`, or `isForeignIp === 1 && isNewBeneficiary === 1 && amount > 50000`), an enabled policy `declineThreshold`, or an authoritative banking control. Missing indicators and unsupported categories (`Desktop`, `Tablet`) require at least `STEP_UP`.
+- **External vs Internal Explanations:** External banking API responses (`/api/v1/screening/evaluate` and replays) return safe high-level reason codes and human-readable policy explanations only — omitting internal TreeSHAP contribution vectors, point deltas (`pts`), base values, raw feature vectors, and reconstruction diagnostics. Genuine TreeSHAP explanations are restricted to internal administrative endpoints and the Sandbox Playground.
 - **Verified Fraud Independence:** Even when `DECLINE` is issued (`scoreBasedDeclineEnabled = true` or critical fallback safeguard), `verifiedFraudLabel` remains `UNKNOWN` and `riskCategory` uses `SUSPICIOUS` rather than claiming confirmed fraud.
-- **ML Readiness (`/health/ready`) vs Degraded Fallback:** Database + active `RiskPolicy` readiness are checked independently from Python FastAPI readiness. When FastAPI is unreachable or incompatible, critical deterministic safety rules (`amount >= 500000`, `velocity >= 5`, or foreign IP + new beneficiary + `amount > 50000`) retain decline protection (`CRITICAL_FALLBACK_SAFEGUARD`).
+- **ML Readiness (`/health/ready`) vs Degraded Fallback:** Database + active `RiskPolicy` readiness are checked independently from Python FastAPI readiness. When FastAPI is unreachable, times out across headers/body, or returns an incompatible `featureSchemaVersion`, FinGuard falls back safely while retaining the three critical deterministic safeguards (`CRITICAL_FALLBACK_SAFEGUARD`).
 
 ### Idempotency & Retry Guidance
 

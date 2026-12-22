@@ -44,7 +44,12 @@ export const RiskPolicy = () => {
         setPolicyName(data.activePolicy.name || "Default Sandbox Policy");
         setSuspicionThreshold(data.activePolicy.suspicionThreshold);
         setScoreBasedDeclineEnabled(Boolean(data.activePolicy.scoreBasedDeclineEnabled));
-        setDeclineThreshold(data.activePolicy.declineThreshold ?? 71);
+        setDeclineThreshold(
+          data.activePolicy.declineThreshold === null ||
+            data.activePolicy.declineThreshold === undefined
+            ? ""
+            : data.activePolicy.declineThreshold
+        );
       }
       setHistory(data?.policies || []);
     } catch (err) {
@@ -68,18 +73,17 @@ export const RiskPolicy = () => {
 
   const validateDraft = () => {
     const s = Number(suspicionThreshold);
-    const d = Number(declineThreshold);
 
     if (!Number.isInteger(s) || s < 1 || s > 100) {
       return "Suspicion threshold must be an integer between 1 and 100.";
     }
     if (scoreBasedDeclineEnabled) {
+      if (declineThreshold === "" || declineThreshold === null || declineThreshold === undefined) {
+        return "Decline threshold is required when score-based decline is enabled.";
+      }
+      const d = Number(declineThreshold);
       if (!Number.isInteger(d) || d <= s || d > 100) {
         return "Decline threshold must be strictly greater than suspicion threshold and at most 100.";
-      }
-    } else if (declineThreshold !== "" && declineThreshold !== null) {
-      if (!Number.isInteger(d) || d <= s || d > 100) {
-        return "Inactive decline threshold must exceed suspicion threshold (or leave unchanged above suspicion threshold).";
       }
     }
     if (!changeReason || changeReason.trim().length < 3) {
@@ -108,10 +112,7 @@ export const RiskPolicy = () => {
         name: policyName.trim() || "Sandbox Risk Policy",
         suspicionThreshold: Number(suspicionThreshold),
         scoreBasedDeclineEnabled: Boolean(scoreBasedDeclineEnabled),
-        declineThreshold:
-          declineThreshold === "" || declineThreshold === null
-            ? null
-            : Number(declineThreshold),
+        declineThreshold: scoreBasedDeclineEnabled ? Number(declineThreshold) : null,
         changeReason: changeReason.trim(),
       };
       const res = await api.put("/policies/active", payload);
@@ -399,12 +400,13 @@ export const RiskPolicy = () => {
                     min={2}
                     max={100}
                     disabled={!scoreBasedDeclineEnabled}
-                    value={declineThreshold}
+                    placeholder="Inactive (null)"
+                    value={scoreBasedDeclineEnabled ? declineThreshold : ""}
                     onChange={(e) => setDeclineThreshold(e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-[#E7E2DE] bg-[#FAF8F6] font-mono disabled:opacity-50"
                   />
                   <span className="block text-[11px] text-[#78716C] mt-1">
-                    Active only when score-based decline is explicitly enabled.
+                    Active only when score-based decline is explicitly enabled (submits null when disabled).
                   </span>
                 </div>
 
@@ -413,7 +415,21 @@ export const RiskPolicy = () => {
                     <input
                       type="checkbox"
                       checked={scoreBasedDeclineEnabled}
-                      onChange={(e) => setScoreBasedDeclineEnabled(e.target.checked)}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setScoreBasedDeclineEnabled(checked);
+                        setValidationError(null);
+                        if (!checked) {
+                          setDeclineThreshold("");
+                        } else if (
+                          declineThreshold === "" ||
+                          declineThreshold === null ||
+                          Number(declineThreshold) <= Number(suspicionThreshold || 31)
+                        ) {
+                          const sNum = Number(suspicionThreshold) || 31;
+                          setDeclineThreshold(sNum < 100 ? Math.min(100, Math.max(71, sNum + 1)) : "");
+                        }
+                      }}
                       className="rounded border-[#E7E2DE] text-[#620902] focus:ring-[#620902]"
                     />
                     <span>

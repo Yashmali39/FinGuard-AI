@@ -106,7 +106,11 @@ components:
             reasonCodes: { type: array, items: { type: string } }
             indicators: { type: array, items: { type: string } }
             unknownRiskIndicators: { type: array, items: { type: string } }
-            explanation: { type: string }
+            explanation:
+              type: string
+              description: >
+                Safe high-level screening explanation derived from reason codes and active policy
+                decision (omits internal SHAP contributions, base values, and feature vectors).
             modelName: { type: string }
             modelVersion: { type: string }
             featureSchemaVersion: { type: string }

@@ -89,16 +89,17 @@ export const Reports = () => {
     const rows = [
       ["Section", "Metric", "Value"],
       ["Transactions", "Total Screened", summary.transactions?.total ?? 0],
-      ["Transactions", "High-Risk Flagged (FRAUD)", summary.transactions?.fraud ?? 0],
-      ["Transactions", "Suspicious (STEP_UP)", summary.transactions?.suspicious ?? 0],
-      ["Transactions", "Safe (APPROVE)", summary.transactions?.safe ?? 0],
-      ["Transactions", "Flagged Rate (%)", summary.transactions?.fraudRate ?? 0],
+      ["Transactions", "Flagged / Declined (Predicted)", summary.transactions?.fraud ?? 0],
+      ["Transactions", "Suspected / Step-Up", summary.transactions?.suspicious ?? 0],
+      ["Transactions", "Low-Risk / Approved", summary.transactions?.safe ?? 0],
+      ["Transactions", "High-Risk Flagged Rate (%)", summary.transactions?.fraudRate ?? 0],
       ["Alerts", "Total Alerts", summary.alerts?.total ?? 0],
       ["Alerts", "Open Alerts", summary.alerts?.open ?? 0],
       ["Alerts", "Resolved Alerts", summary.alerts?.resolved ?? 0],
       ["Cases", "Total Cases", summary.cases?.total ?? 0],
       ["Cases", "Open Cases", summary.cases?.open ?? 0],
       ["Cases", "Confirmed Fraud Cases", summary.cases?.confirmedFraud ?? 0],
+      ["Cases", "Confirmed Fraud Feedback", summary.cases?.confirmedFraudFeedback ?? 0],
       ["Cases", "Closed Cases", summary.cases?.closed ?? 0],
       [],
       ["Channel", "Flagged Count", "Flagged Amount (INR)"],
@@ -205,19 +206,19 @@ export const Reports = () => {
                   </span>
                 </div>
                 <div className="flex justify-between py-2">
-                  <span className="text-[#57534E]">High-Risk (Declined)</span>
+                  <span className="text-[#57534E]">Flagged / Declined (Predicted)</span>
                   <span className="font-semibold text-[#B91C1C] tabular-nums">
                     {summary?.transactions?.fraud ?? 0}
                   </span>
                 </div>
                 <div className="flex justify-between py-2">
-                  <span className="text-[#57534E]">Suspicious (Step-Up)</span>
+                  <span className="text-[#57534E]">Suspected / Step-Up</span>
                   <span className="font-semibold text-[#B45309] tabular-nums">
                     {summary?.transactions?.suspicious ?? 0}
                   </span>
                 </div>
                 <div className="flex justify-between py-2">
-                  <span className="text-[#57534E]">Low-Risk (Approved)</span>
+                  <span className="text-[#57534E]">Low-Risk / Approved</span>
                   <span className="font-semibold text-[#15803D] tabular-nums">
                     {summary?.transactions?.safe ?? 0}
                   </span>
@@ -456,9 +457,13 @@ export const Reports = () => {
                   <div className="flex justify-between">
                     <span className="text-[#57534E]">Precision / Recall / F1</span>
                     <span className="font-mono font-semibold text-[#620902]">
-                      {modelPerf?.modelClassificationMetrics?.precision ?? "—"}% /{" "}
-                      {modelPerf?.modelClassificationMetrics?.recall ?? "—"}% /{" "}
-                      {modelPerf?.modelClassificationMetrics?.f1Score ?? "—"}%
+                      {[
+                        modelPerf?.modelClassificationMetrics?.precision,
+                        modelPerf?.modelClassificationMetrics?.recall,
+                        modelPerf?.modelClassificationMetrics?.f1Score,
+                      ]
+                        .map((v) => (v !== null && v !== undefined ? `${v}%` : "Unavailable"))
+                        .join(" / ")}
                     </span>
                   </div>
                   <div className="flex justify-between">

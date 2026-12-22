@@ -1,5 +1,6 @@
 import env from "../../config/env.js";
 import ApiError from "../../utils/ApiError.js";
+import { evaluateHybridRiskDecision } from "../policy/policy.service.js";
 
 export const MODEL_SUPPORTED_TRANSACTION_TYPES = new Set([
   "CARD",
@@ -10,6 +11,14 @@ export const MODEL_SUPPORTED_TRANSACTION_TYPES = new Set([
 ]);
 
 export const MODEL_SUPPORTED_DEVICE_TYPES = new Set(["ATM", "Mobile", "POS", "Web"]);
+
+export const SUPPORTED_ML_FEATURE_SCHEMA_VERSIONS = new Set(["banking_features_v1.0"]);
+
+export const DEFAULT_SANDBOX_FALLBACK_POLICY = Object.freeze({
+  suspicionThreshold: 31,
+  scoreBasedDeclineEnabled: false,
+  declineThreshold: 71,
+});
 
 /**
  * Deterministic rule-based fraud scoring engine.
@@ -152,40 +161,19 @@ export const scoreWithFallbackRules = (features, options = {}) => {
 
   const finalScore = Math.min(Math.max(score, 0), 100);
 
-  // Critical deterministic fallback safeguards (retained per Phase 3 Task 3.9)
+  // Critical deterministic fallback safeguards (retained per Phase 3 P3-A02; score>=71 removed)
   const criticalSafetyRule =
     amount >= 500000 ||
     velocity >= 5 ||
-    (isForeignIp === 1 && isNewBeneficiary === 1 && amount > 50000) ||
-    finalScore >= 71;
-
-  let decision;
-  let prediction;
-  if (criticalSafetyRule) {
-    decision = "DECLINE";
-    prediction = "FRAUD";
-  } else if (finalScore >= 31) {
-    decision = "STEP_UP";
-    prediction = "SUSPICIOUS";
-  } else {
-    decision = "APPROVE";
-    prediction = "SAFE";
-  }
+    (isForeignIp === 1 && isNewBeneficiary === 1 && amount > 50000);
 
   const isConstrainedDegradation = hasUnknownIndicators || hasUnsupportedCategory;
-  const explanation =
-    indicators.length > 0
-      ? indicators.join("; ")
-      : "Transaction parameters conform to legitimate historical banking patterns.";
-
-  return {
+  const baseEvaluation = {
     success: true,
     riskScore: finalScore,
     rawRiskScore: finalScore,
     probability: null,
     fraudProbability: null,
-    prediction,
-    decision,
     modelName: isConstrainedDegradation
       ? "conservative_degraded_rules"
       : "deterministic_fallback_rules",
@@ -201,31 +189,107 @@ export const scoreWithFallbackRules = (features, options = {}) => {
     unsupportedCategory: hasUnsupportedCategory,
     reasonCodes: Array.from(new Set(reasonCodes)),
     indicators,
-    explanation,
     isFallback: true,
     criticalRuleTriggered: criticalSafetyRule,
   };
+
+  // Delegate recommendation classification exclusively to the authoritative hybrid policy engine
+  const policySnapshot = options.policy || DEFAULT_SANDBOX_FALLBACK_POLICY;
+  const hybridOutcome = evaluateHybridRiskDecision({
+    scoreInfo: baseEvaluation,
+    policy: policySnapshot,
+    authoritativeControls: options.authoritativeControls,
+  });
+
+  let explanation =
+    indicators.length > 0
+      ? indicators.join("; ")
+      : "Transaction parameters conform to legitimate historical banking patterns.";
+
+  if (hybridOutcome.policyReasonCodes.includes("CONSERVATIVE_FALLBACK_STEP_UP_FLOOR")) {
+    explanation = `${explanation}; Conservative fallback step-up floor applied (fallback score ${finalScore} >= 31).`;
+  }
+
+  return {
+    ...baseEvaluation,
+    riskScore: hybridOutcome.riskScore,
+    rawRiskScore: hybridOutcome.rawRiskScore,
+    prediction: hybridOutcome.prediction,
+    riskClassification: hybridOutcome.riskClassification,
+    decision: hybridOutcome.decision,
+    verifiedFraudLabel: hybridOutcome.verifiedFraudLabel,
+    policyReasonCodes: hybridOutcome.policyReasonCodes,
+    reasonCodes: hybridOutcome.reasonCodes,
+    explanation,
+  };
 };
 
-const isValidPhase3MlResult = (mlResult) => {
-  return (
-    mlResult &&
-    mlResult.success === true &&
-    mlResult.evaluationSource === "ML" &&
-    typeof mlResult.riskScore === "number" &&
-    Number.isFinite(mlResult.riskScore) &&
-    mlResult.riskScore >= 0 &&
-    mlResult.riskScore <= 100 &&
-    typeof mlResult.rawRiskScore === "number" &&
-    Number.isFinite(mlResult.rawRiskScore) &&
-    mlResult.rawRiskScore >= 0 &&
-    mlResult.rawRiskScore <= 100 &&
-    typeof mlResult.modelName === "string" &&
-    mlResult.modelName.length > 0 &&
-    typeof mlResult.modelVersion === "string" &&
-    mlResult.modelVersion.length > 0 &&
-    typeof mlResult.featureSchemaVersion === "string"
-  );
+export const isValidPhase3MlResult = (mlResult) => {
+  if (
+    !mlResult ||
+    typeof mlResult !== "object" ||
+    mlResult.success !== true ||
+    mlResult.evaluationSource !== "ML" ||
+    typeof mlResult.modelName !== "string" ||
+    mlResult.modelName.trim().length === 0 ||
+    typeof mlResult.modelVersion !== "string" ||
+    mlResult.modelVersion.trim().length === 0 ||
+    !SUPPORTED_ML_FEATURE_SCHEMA_VERSIONS.has(mlResult.featureSchemaVersion)
+  ) {
+    return false;
+  }
+
+  if (
+    typeof mlResult.riskScore !== "number" ||
+    !Number.isInteger(mlResult.riskScore) ||
+    mlResult.riskScore < 0 ||
+    mlResult.riskScore > 100
+  ) {
+    return false;
+  }
+
+  if (
+    typeof mlResult.rawRiskScore !== "number" ||
+    !Number.isFinite(mlResult.rawRiskScore) ||
+    mlResult.rawRiskScore < 0 ||
+    mlResult.rawRiskScore > 100
+  ) {
+    return false;
+  }
+
+  if (
+    typeof mlResult.fraudProbability !== "number" ||
+    !Number.isFinite(mlResult.fraudProbability) ||
+    mlResult.fraudProbability < 0 ||
+    mlResult.fraudProbability > 1
+  ) {
+    return false;
+  }
+
+  // Consistency between fraudProbability [0..1] and rawRiskScore [0..100]
+  if (Math.abs(mlResult.fraudProbability * 100 - mlResult.rawRiskScore) > 0.05) {
+    return false;
+  }
+
+  // Consistency between rawRiskScore and rounded integer riskScore (tolerance 1 for boundary floats)
+  if (Math.abs(mlResult.riskScore - Math.round(mlResult.rawRiskScore)) > 1) {
+    return false;
+  }
+
+  // Required contract metadata
+  const meta = mlResult.evaluationMetadata;
+  if (
+    !meta ||
+    typeof meta !== "object" ||
+    typeof meta.adapterId !== "string" ||
+    meta.adapterId.trim().length === 0 ||
+    !Array.isArray(meta.featureOrdering) ||
+    meta.featureOrdering.length !== 9
+  ) {
+    return false;
+  }
+
+  return true;
 };
 
 const deriveFallbackMlSignals = (features) => {
@@ -268,26 +332,65 @@ const deriveFallbackMlSignals = (features) => {
 /**
  * Probes the FastAPI ML inference service readiness without throwing.
  */
-export const checkMlServiceHealth = async (mlServiceUrl = env.ML_SERVICE_URL) => {
+export const checkMlServiceHealth = async (
+  mlServiceUrl = env.ML_SERVICE_URL,
+  options = {}
+) => {
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && options.timeoutMs > 0
+      ? options.timeoutMs
+      : Math.min(1000, env.ML_REQUEST_TIMEOUT_MS);
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), Math.min(1000, env.ML_REQUEST_TIMEOUT_MS));
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const response = await fetch(`${mlServiceUrl}/health/ready`, {
       method: "GET",
       signal: controller.signal,
     });
-    clearTimeout(timeoutId);
-    const body = await response.json().catch(() => null);
+    let body = null;
+    try {
+      body = await response.json();
+    } catch (parseErr) {
+      if (parseErr?.name === "AbortError" || controller.signal.aborted) {
+        throw parseErr;
+      }
+      body = null;
+    }
 
     if (response.ok && body?.ready === true) {
+      const hasIdentity =
+        typeof body.modelName === "string" &&
+        body.modelName.trim().length > 0 &&
+        typeof body.modelVersion === "string" &&
+        body.modelVersion.trim().length > 0;
+      const schemaSupported = SUPPORTED_ML_FEATURE_SCHEMA_VERSIONS.has(
+        body.featureSchemaVersion
+      );
+
+      if (!hasIdentity || !schemaSupported) {
+        return {
+          reachable: true,
+          ready: false,
+          status: "incompatible_schema",
+          modelName: body.modelName || null,
+          modelVersion: body.modelVersion || null,
+          featureSchemaVersion: body.featureSchemaVersion || null,
+          explanationAvailable: false,
+          degradedMode: true,
+          reason: !schemaSupported
+            ? `Unsupported or missing ML featureSchemaVersion: ${body.featureSchemaVersion || "missing"}`
+            : "ML readiness payload omitted required model identity.",
+        };
+      }
+
       return {
         reachable: true,
         ready: true,
         status: "ready",
-        modelName: body.modelName || "banking_fraud_rf",
-        modelVersion: body.modelVersion || "unknown",
-        featureSchemaVersion: body.featureSchemaVersion || "banking_features_v1.0",
+        modelName: body.modelName,
+        modelVersion: body.modelVersion,
+        featureSchemaVersion: body.featureSchemaVersion,
         explanationAvailable: Boolean(body.explanationAvailable),
         degradedMode: false,
       };
@@ -305,11 +408,10 @@ export const checkMlServiceHealth = async (mlServiceUrl = env.ML_SERVICE_URL) =>
       reason: body?.message || `ML service responded HTTP ${response.status}`,
     };
   } catch (err) {
-    clearTimeout(timeoutId);
     return {
       reachable: false,
       ready: false,
-      status: "unreachable",
+      status: err?.name === "AbortError" ? "timeout" : "unreachable",
       modelName: null,
       modelVersion: null,
       featureSchemaVersion: null,
@@ -317,6 +419,8 @@ export const checkMlServiceHealth = async (mlServiceUrl = env.ML_SERVICE_URL) =>
       degradedMode: true,
       reason: err?.name === "AbortError" ? "ML readiness probe timed out" : "ML service unreachable",
     };
+  } finally {
+    clearTimeout(timeoutId);
   }
 };
 
@@ -331,6 +435,7 @@ export const evaluateTransactionFraud = async (features, options = {}) => {
     mlServiceUrl = env.ML_SERVICE_URL,
     unknownIndicators = [],
     mlInternalToken = env.ML_INTERNAL_TOKEN,
+    mlRequestTimeoutMs = env.ML_REQUEST_TIMEOUT_MS,
   } = options;
 
   const missingIndicators =
@@ -378,7 +483,7 @@ export const evaluateTransactionFraud = async (features, options = {}) => {
   }
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), env.ML_REQUEST_TIMEOUT_MS);
+  const timeoutId = setTimeout(() => controller.abort(), mlRequestTimeoutMs);
   let degradedCode = null;
 
   try {
@@ -403,28 +508,26 @@ export const evaluateTransactionFraud = async (features, options = {}) => {
       }),
       signal: controller.signal,
     });
-    clearTimeout(timeoutId);
 
     if (response.ok) {
-      const mlResult = await response.json().catch(() => null);
+      let mlResult = null;
+      try {
+        mlResult = await response.json();
+      } catch (parseErr) {
+        if (parseErr?.name === "AbortError" || controller.signal.aborted) {
+          throw parseErr;
+        }
+        mlResult = null;
+      }
       if (isValidPhase3MlResult(mlResult)) {
         const signals = deriveFallbackMlSignals(features);
         const explanations = mlResult.explanations || null;
 
-        let explanationText =
+        // Safe domain-level summary; internal SHAP numbers stay strictly inside mlExplanations
+        const explanationText =
           signals.indicators.length > 0
             ? signals.indicators.join("; ")
-            : "ML model evaluation within normal historical patterns.";
-
-        if (explanations?.topContributors?.length > 0) {
-          const topUp = explanations.topContributors
-            .filter((item) => item.direction === "INCREASES_RISK")
-            .slice(0, 3)
-            .map((item) => `${item.feature} (+${item.scorePointsContribution} pts)`);
-          if (topUp.length > 0) {
-            explanationText = `Top ML risk drivers: ${topUp.join(", ")}`;
-          }
-        }
+            : "ML risk evaluation completed within normal historical patterns.";
 
         return {
           success: true,
@@ -451,16 +554,17 @@ export const evaluateTransactionFraud = async (features, options = {}) => {
         };
       }
 
-      degradedCode = "ML_INVALID_RESPONSE";
-      console.warn("[FinGuard ML Bridge] ML service returned malformed prediction payload.");
+      degradedCode = "ML_INCOMPATIBLE_CONTRACT";
+      console.warn("[FinGuard ML Bridge] ML service returned incompatible or malformed prediction payload.");
     } else {
       degradedCode = response.status === 422 ? "MODEL_CONTRACT_REJECTED" : "ML_HTTP_ERROR";
       console.warn(`[FinGuard ML Bridge] ML service returned status ${response.status}.`);
     }
   } catch (err) {
-    clearTimeout(timeoutId);
     degradedCode = err?.name === "AbortError" ? "ML_TIMEOUT" : "ML_UNREACHABLE";
     console.info(`[FinGuard ML Bridge] Python ML service unreachable (${err.message}).`);
+  } finally {
+    clearTimeout(timeoutId);
   }
 
   if (!allowFallback) {

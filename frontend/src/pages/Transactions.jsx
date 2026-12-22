@@ -225,7 +225,9 @@ export const Transactions = () => {
       render: (tx) => (
         <RiskBadge
           score={tx.riskAssessment?.riskScore}
-          category={tx.riskAssessment?.prediction}
+          category={
+            tx.riskAssessment?.riskClassification || tx.riskAssessment?.prediction
+          }
         />
       ),
     },

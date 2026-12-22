@@ -342,3 +342,96 @@ def test_bounded_concurrency_rejects_excess_backlog_cleanly():
         assert statuses == [200, 503]
         busy_resp = r1 if r1.status_code == 503 else r2
         assert busy_resp.json()["errorCode"] == "ML_INFERENCE_BUSY"
+
+
+def test_shap_reconstruction_tolerance_dimensions_and_finite_validation():
+    import numpy as np
+
+    app = create_app(settings=_default_settings(enable_shap=True))
+    with TestClient(app) as client:
+        baseline = client.post("/predict", json=SAMPLE_HIGH_RISK)
+        assert baseline.status_code == 200
+        baseline_body = baseline.json()
+        assert baseline_body["explanationStatus"] == "AVAILABLE"
+        assert baseline_body["explanations"]["reconstructionError"] <= 1e-4
+
+        adapter = app.state.adapter
+        orig_explainer = adapter._explainer
+        orig_preprocessor = adapter._pipeline.named_steps["preprocessor"]
+        transformed_cols = list(orig_preprocessor.get_feature_names_out())
+
+        # 1) Excessive reconstruction error (> 1e-4) -> explanationStatus=FAILED, prediction preserved
+        class DriftedExplainer:
+            expected_value = [0.5, 0.5]
+
+            def shap_values(self, x):
+                arr = np.zeros((1, x.shape[1], 2), dtype=float)
+                return arr
+
+        adapter._explainer = DriftedExplainer()
+        try:
+            drifted = client.post("/predict", json=SAMPLE_HIGH_RISK)
+            assert drifted.status_code == 200
+            d_body = drifted.json()
+            assert d_body["explanationStatus"] == "FAILED"
+            assert d_body["explanations"] is None
+            assert d_body["riskScore"] == baseline_body["riskScore"]
+            assert d_body["fraudProbability"] == baseline_body["fraudProbability"]
+        finally:
+            adapter._explainer = orig_explainer
+
+        # 2) Incompatible contribution dimension count -> FAILED, prediction preserved
+        class BadDimExplainer:
+            expected_value = [0.5, 0.5]
+
+            def shap_values(self, x):
+                return np.zeros((1, max(1, x.shape[1] - 2), 2), dtype=float)
+
+        adapter._explainer = BadDimExplainer()
+        try:
+            bad_dim = client.post("/predict", json=SAMPLE_HIGH_RISK)
+            assert bad_dim.status_code == 200
+            b_body = bad_dim.json()
+            assert b_body["explanationStatus"] == "FAILED"
+            assert b_body["explanations"] is None
+            assert b_body["riskScore"] == baseline_body["riskScore"]
+        finally:
+            adapter._explainer = orig_explainer
+
+        # 3) Non-finite (NaN) SHAP contribution -> FAILED, prediction preserved
+        class NaNExplainer:
+            expected_value = [0.5, 0.5]
+
+            def shap_values(self, _x):
+                arr = np.zeros((1, len(transformed_cols), 2), dtype=float)
+                arr[0, 0, 1] = float("nan")
+                return arr
+
+        adapter._explainer = NaNExplainer()
+        try:
+            nan_res = client.post("/predict", json=SAMPLE_HIGH_RISK)
+            assert nan_res.status_code == 200
+            n_body = nan_res.json()
+            assert n_body["explanationStatus"] == "FAILED"
+            assert n_body["explanations"] is None
+            assert n_body["riskScore"] == baseline_body["riskScore"]
+        finally:
+            adapter._explainer = orig_explainer
+
+        # 4) Non-finite base value -> FAILED, prediction preserved
+        class NaNBaseExplainer:
+            expected_value = [0.5, float("inf")]
+
+            def shap_values(self, _x):
+                return np.zeros((1, len(transformed_cols), 2), dtype=float)
+
+        adapter._explainer = NaNBaseExplainer()
+        try:
+            inf_res = client.post("/predict", json=SAMPLE_HIGH_RISK)
+            assert inf_res.status_code == 200
+            i_body = inf_res.json()
+            assert i_body["explanationStatus"] == "FAILED"
+            assert i_body["explanations"] is None
+            assert i_body["riskScore"] == baseline_body["riskScore"]
+        finally:
+            adapter._explainer = orig_explainer

@@ -346,7 +346,10 @@ export const Cases = () => {
                       {selectedCase.alert?.transaction?.riskAssessment && (
                         <RiskBadge
                           score={selectedCase.alert.transaction.riskAssessment.riskScore}
-                          category={selectedCase.alert.transaction.riskAssessment.prediction}
+                          category={
+                            selectedCase.alert.transaction.riskAssessment.riskClassification ||
+                            selectedCase.alert.transaction.riskAssessment.prediction
+                          }
                         />
                       )}
                       {selectedCase.alert?.transaction && (

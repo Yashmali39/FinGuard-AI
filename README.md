@@ -71,7 +71,7 @@ FinGuard AI is designed as reusable enterprise software where **each customer ba
    - Least-privilege scopes: `SCREENING_WRITE`, `OUTCOME_WRITE`, `FEEDBACK_WRITE`.
    - One-time secret reveal on creation/rotation, immediate invalidation on rotation/revocation, and complete separation from human JWT auth.
 3. **Standardized Screening & Concurrency-Safe Idempotency (`POST /api/v1/screening/evaluate`)**
-   - Strict Zod contract (INR-only in Phase 2, deterministic `hour` derivation in `SCREENING_HOUR_TIMEZONE`, server-derived velocity, `null` for omitted optional metadata, prohibited sensitive/outcome fields).
+   - Strict Zod contract (INR-only in Phase 2, deterministic `hour` derivation in `SCREENING_HOUR_TIMEZONE`, server-derived velocity over inclusive `[occurredAt - 60m, occurredAt]` snapshot excluding self and committed duplicates, `null` for omitted optional metadata, prohibited sensitive/outcome fields).
    - Lease-backed PostgreSQL `IdempotencyRecord` preventing duplicate transactions/assessments/alerts/cases across concurrent retries, credential rotation, and abandoned processing lease takeovers.
 4. **Payment Outcome & Verified Fraud Feedback (`/api/v1/transactions/outcome`, `/api/v1/transactions/feedback`)**
    - Row-locked (`FOR UPDATE`) outcome state transitions with `PaymentOutcomeEvent` history, stale-event rejection, and discrepancy detection.

@@ -132,6 +132,82 @@ const parseExplanationJson = (raw) => {
   }
 };
 
+const EXTERNAL_REASON_CODE_DESCRIPTIONS = {
+  HIGH_TRANSACTION_VELOCITY: "Elevated short-window transaction frequency detected",
+  ELEVATED_TRANSACTION_VELOCITY: "Moderate short-window transaction frequency detected",
+  UNUSUAL_AMOUNT: "Transaction amount exceeds typical baseline thresholds",
+  CRITICAL_AMOUNT: "Transaction amount triggers critical deterministic value safeguard",
+  LARGE_NEW_BENEFICIARY_TRANSFER: "High-value transfer to first-time beneficiary",
+  NEW_BENEFICIARY: "Transfer to first-time beneficiary",
+  ODD_HOURS_HIGH_VALUE: "High-value transfer during off-peak hours",
+  FOREIGN_IP_RISK: "Foreign or anonymizing IP context reported",
+  LOCATION_MISMATCH: "Geolocation mismatch context reported",
+  UNKNOWN_RISK_CONTEXT: "Incomplete risk context indicators required conservative review",
+  MODEL_FEATURE_UNSUPPORTED_CATEGORY: "Input category outside active model feature vocabulary",
+  CRITICAL_FALLBACK_SAFEGUARD: "Deterministic critical risk safeguard triggered",
+  CONSERVATIVE_FALLBACK_STEP_UP_FLOOR: "Conservative fallback verification threshold applied",
+  POLICY_SCORE_DECLINE_THRESHOLD: "Configured risk policy decline threshold reached",
+  VERIFICATION_FIRST_STEP_UP: "Configured risk policy recommends additional customer verification",
+  SUSPECTED_STEP_UP_BAND: "Transaction falls within policy step-up verification band",
+  CONSERVATIVE_DEGRADATION_STEP_UP: "Conservative step-up required under degraded risk evaluation",
+  LOW_RISK_BELOW_SUSPICION_THRESHOLD: "Transaction risk score within policy approval range",
+  AUTHORITATIVE_BANK_CONTROL: "Authoritative banking restriction applied",
+  ML_UNREACHABLE: "Evaluated via deterministic fallback rules (ML service unavailable)",
+  ML_TIMEOUT: "Evaluated via deterministic fallback rules (ML service timed out)",
+  ML_HTTP_ERROR: "Evaluated via deterministic fallback rules (ML service error)",
+  ML_INCOMPATIBLE_CONTRACT: "Evaluated via deterministic fallback rules (ML schema mismatch)",
+  MODEL_CONTRACT_REJECTED: "Evaluated via deterministic fallback rules (feature contract rejected)",
+};
+
+export const buildExternalExplanationText = ({
+  decision = "APPROVE",
+  riskClassification = null,
+  reasonCodes = [],
+  evaluationSource = "ML",
+} = {}) => {
+  const highLevelSummaries = Array.from(new Set(Array.isArray(reasonCodes) ? reasonCodes : []))
+    .map((code) => EXTERNAL_REASON_CODE_DESCRIPTIONS[code])
+    .filter(Boolean);
+
+  const sourcePrefix =
+    evaluationSource === "ML"
+      ? "Automated ML risk screening"
+      : evaluationSource === "CONSERVATIVE_DEGRADED_RULES"
+        ? "Conservative degraded rule screening"
+        : "Deterministic fallback rule screening";
+
+  const tierLabel =
+    riskClassification || (decision === "APPROVE" ? "LOW_RISK" : "SUSPECTED");
+
+  if (highLevelSummaries.length > 0) {
+    return `${sourcePrefix} (${tierLabel} -> ${decision}): ${highLevelSummaries.join("; ")}.`;
+  }
+
+  return `${sourcePrefix} (${tierLabel} -> ${decision}): Evaluated under active single-bank risk policy.`;
+};
+
+export const sanitizeExternalScreeningResponse = (body) => {
+  if (!body || typeof body !== "object") return body;
+
+  const cleaned = { ...body };
+  delete cleaned.mlExplanations;
+  delete cleaned.explanations;
+  delete cleaned.featuresUsed;
+  delete cleaned.rawRiskScore;
+
+  const safeText = buildExternalExplanationText({
+    decision: cleaned.decision || cleaned.screeningDecision || "APPROVE",
+    riskClassification: cleaned.riskClassification || cleaned.riskCategory,
+    reasonCodes: cleaned.reasonCodes,
+    evaluationSource: cleaned.evaluationSource || (cleaned.isFallback ? "RULES_FALLBACK" : "ML"),
+  });
+
+  cleaned.decisionReason = safeText;
+  cleaned.explanation = safeText;
+  cleaned.verifiedFraudLabel = cleaned.verifiedFraudLabel || "UNKNOWN";
+  return cleaned;
+};
+
 const formatScreeningResponse = ({
   transaction,
   riskAssessment,
@@ -151,6 +227,20 @@ const formatScreeningResponse = ({
     riskAssessment.modelName ||
     details.modelName ||
     (details.isFallback ? "deterministic_fallback_rules" : "banking_fraud_rf");
+  const evaluationSource =
+    riskAssessment.evaluationSource || (details.isFallback ? "RULES_FALLBACK" : "ML");
+  const reasonCodes = Array.isArray(details.reasonCodes) ? details.reasonCodes : [];
+
+  const externalSafeExplanation = buildExternalExplanationText({
+    decision,
+    riskClassification,
+    reasonCodes,
+    evaluationSource,
+  });
+
+  const internalOrExternalExplanation = includeDetailedExplanations
+    ? details.explanation || riskAssessment.explanation
+    : externalSafeExplanation;
 
   const base = {
     assessmentId: riskAssessment.id,
@@ -171,20 +261,23 @@ const formatScreeningResponse = ({
       riskAssessment.confidence !== null && riskAssessment.confidence !== undefined,
     calibratedProbability: false,
     requiresAuth: decision === "STEP_UP",
-    reasonCodes: Array.isArray(details.reasonCodes) ? details.reasonCodes : [],
-    indicators: Array.isArray(details.indicators) ? details.indicators : [],
+    reasonCodes,
+    indicators: includeDetailedExplanations
+      ? Array.isArray(details.indicators)
+        ? details.indicators
+        : []
+      : [],
     unknownRiskIndicators: Array.isArray(details.unknownRiskIndicators)
       ? details.unknownRiskIndicators
       : [],
-    decisionReason: details.explanation || riskAssessment.explanation,
-    explanation: details.explanation || riskAssessment.explanation,
+    decisionReason: internalOrExternalExplanation,
+    explanation: internalOrExternalExplanation,
     modelName,
     modelVersion: riskAssessment.modelVersion,
     featureSchemaVersion:
       riskAssessment.featureSchemaVersion || details.featureSchemaVersion || null,
     policyVersion: riskAssessment.policyVersion ?? details.policyVersion ?? null,
-    evaluationSource:
-      riskAssessment.evaluationSource || (details.isFallback ? "RULES_FALLBACK" : "ML"),
+    evaluationSource,
     explanationStatus:
       riskAssessment.explanationStatus ||
       details.explanationStatus ||
@@ -205,7 +298,7 @@ const formatScreeningResponse = ({
     base.mlExplanations = riskAssessment.mlExplanations;
   }
 
-  return base;
+  return includeDetailedExplanations ? base : sanitizeExternalScreeningResponse(base);
 };
 
 const fetchCommittedTransaction = async (externalTransactionId) => {
@@ -356,8 +449,11 @@ export const screenTransaction = async (
     });
 
     if (slot.mode === "REPLAY") {
+      const replayBody = isSandbox
+        ? slot.responseBody
+        : sanitizeExternalScreeningResponse(slot.responseBody);
       return {
-        ...slot.responseBody,
+        ...replayBody,
         isReplay: true,
         isDuplicate: true,
       };
@@ -539,7 +635,10 @@ export const screenTransaction = async (
     const authoritativeControls = evaluateAuthoritativeControls(validatedBody);
 
     // Execute ML inference / conservative fallback OUTSIDE any DB transaction
-    const evaluation = await evaluateFraudFn(features, { unknownIndicators });
+    const evaluation = await evaluateFraudFn(features, {
+      unknownIndicators,
+      policy: activePolicy,
+    });
 
     if (
       !evaluation ||

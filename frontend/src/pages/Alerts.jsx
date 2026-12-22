@@ -206,7 +206,10 @@ export const Alerts = () => {
                     {alert.transaction?.riskAssessment && (
                       <RiskBadge
                         score={alert.transaction.riskAssessment.riskScore}
-                        category={alert.transaction.riskAssessment.prediction}
+                        category={
+                          alert.transaction.riskAssessment.riskClassification ||
+                          alert.transaction.riskAssessment.prediction
+                        }
                       />
                     )}
                   </div>

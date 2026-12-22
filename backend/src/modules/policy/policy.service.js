@@ -277,10 +277,21 @@ export const evaluateHybridRiskDecision = ({
     scoreInfo.unknownRiskIndicators.length > 0;
   const hasUnsupportedCategory = Boolean(scoreInfo.unsupportedCategory);
   const requiresConservativeStepUp = hasUnknownContext || hasUnsupportedCategory;
+  const effectiveSuspicionThreshold = isFallback
+    ? Math.min(31, policy.suspicionThreshold)
+    : policy.suspicionThreshold;
 
   let decision;
   let riskClassification;
 
+  // Authoritative Hybrid Policy Precedence (P3-A01 / P3-A02):
+  // 1. Trusted authoritative bank restriction -> DECLINE
+  // 2. Deterministic critical safety rule during fallback -> DECLINE
+  // 3. Enabled score-based decline threshold -> DECLINE
+  // 4. Missing context indicators or unsupported model category -> minimum STEP_UP
+  // 5. Fallback score >= min(31, configured suspicionThreshold) -> STEP_UP
+  // 6. Successful ML score >= configured suspicionThreshold -> STEP_UP
+  // 7. Otherwise -> APPROVE
   if (authoritativeControls?.blocked) {
     decision = "DECLINE";
     riskClassification = "SUSPECTED";
@@ -299,7 +310,24 @@ export const evaluateHybridRiskDecision = ({
     decision = "DECLINE";
     riskClassification = "SUSPECTED";
     policyReasonCodes.push("POLICY_SCORE_DECLINE_THRESHOLD");
-  } else if (continuousScore >= policy.suspicionThreshold) {
+  } else if (requiresConservativeStepUp) {
+    // Missing risk context or unsupported model category must never silently auto-approve
+    decision = "STEP_UP";
+    riskClassification = "SUSPECTED";
+    policyReasonCodes.push("CONSERVATIVE_DEGRADATION_STEP_UP");
+  } else if (isFallback && continuousScore >= effectiveSuspicionThreshold) {
+    decision = "STEP_UP";
+    riskClassification = "SUSPECTED";
+    if (continuousScore < policy.suspicionThreshold) {
+      policyReasonCodes.push("CONSERVATIVE_FALLBACK_STEP_UP_FLOOR");
+    } else {
+      policyReasonCodes.push(
+        policy.scoreBasedDeclineEnabled
+          ? "SUSPECTED_STEP_UP_BAND"
+          : "VERIFICATION_FIRST_STEP_UP"
+      );
+    }
+  } else if (!isFallback && continuousScore >= policy.suspicionThreshold) {
     decision = "STEP_UP";
     riskClassification = "SUSPECTED";
     policyReasonCodes.push(
@@ -307,11 +335,6 @@ export const evaluateHybridRiskDecision = ({
         ? "SUSPECTED_STEP_UP_BAND"
         : "VERIFICATION_FIRST_STEP_UP"
     );
-  } else if (requiresConservativeStepUp) {
-    // Missing risk context or unsupported model category must never silently auto-approve
-    decision = "STEP_UP";
-    riskClassification = "SUSPECTED";
-    policyReasonCodes.push("CONSERVATIVE_DEGRADATION_STEP_UP");
   } else {
     decision = "APPROVE";
     riskClassification = "LOW_RISK";
@@ -322,15 +345,15 @@ export const evaluateHybridRiskDecision = ({
   const prediction = riskClassification === "LOW_RISK" ? "SAFE" : "SUSPICIOUS";
 
   let apiRiskScore = Math.min(Math.max(Math.round(continuousScore), 0), 100);
-  if (decision === "APPROVE" && apiRiskScore >= policy.suspicionThreshold) {
-    apiRiskScore = Math.max(0, policy.suspicionThreshold - 1);
+  if (decision === "APPROVE" && apiRiskScore >= effectiveSuspicionThreshold) {
+    apiRiskScore = Math.max(0, effectiveSuspicionThreshold - 1);
   } else if (
     decision === "STEP_UP" &&
     policy.scoreBasedDeclineEnabled &&
     policy.declineThreshold !== null &&
     apiRiskScore >= policy.declineThreshold
   ) {
-    apiRiskScore = Math.max(policy.suspicionThreshold, policy.declineThreshold - 1);
+    apiRiskScore = Math.max(effectiveSuspicionThreshold, policy.declineThreshold - 1);
   }
 
   const combinedReasonCodes = Array.from(

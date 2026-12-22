@@ -409,8 +409,8 @@ export const Dashboard = () => {
             </ChartCard>
 
             <ChartCard
-              title="Risk Score Distribution"
-              subtitle="Screened transactions grouped by risk score band (0–100)."
+              title="Descriptive Score Bands (0–100)"
+              subtitle="Historical score distribution only; screening decisions follow each record's active policy version."
               className="lg:col-span-4"
             >
               <div className="h-64 w-full">
@@ -571,7 +571,10 @@ export const Dashboard = () => {
                           <td className="py-3 px-3">
                             <RiskBadge
                               score={tx.riskAssessment?.riskScore}
-                              category={tx.riskAssessment?.prediction}
+                              category={
+                                tx.riskAssessment?.riskClassification ||
+                                tx.riskAssessment?.prediction
+                              }
                             />
                           </td>
                           <td className="py-3 pl-3 text-right">
@@ -649,28 +652,28 @@ export const Dashboard = () => {
               <div className="p-3.5 rounded-xl bg-[#FAF8F6] border border-[#E7E2DE]">
                 <div className="flex items-center justify-between mb-1.5">
                   <StatusBadge value="APPROVE" />
-                  <span className="text-[11px] font-mono text-[#78716C]">Score 0–30</span>
+                  <span className="text-[11px] font-mono text-[#78716C]">LOW_RISK &lt; Threshold</span>
                 </div>
                 <p className="text-xs text-[#57534E] leading-relaxed">
-                  Low fraud risk detected. FinGuard marks the transaction as screened; the external institution decides final settlement.
+                  Score below the active policy suspicion threshold with complete supported risk context. The external bank retains final settlement authority.
                 </p>
               </div>
               <div className="p-3.5 rounded-xl bg-[#FAF8F6] border border-[#E7E2DE]">
                 <div className="flex items-center justify-between mb-1.5">
                   <StatusBadge value="STEP_UP" />
-                  <span className="text-[11px] font-mono text-[#78716C]">Score 31–70</span>
+                  <span className="text-[11px] font-mono text-[#78716C]">Verification-First Default</span>
                 </div>
                 <p className="text-xs text-[#57534E] leading-relaxed">
-                  Intermediate risk detected. Recommends additional customer verification by the external institution; transaction enters review.
+                  Score meets active suspicion threshold (or conservative fallback/degraded rule). External bank performs additional customer verification.
                 </p>
               </div>
               <div className="p-3.5 rounded-xl bg-[#FAF8F6] border border-[#E7E2DE]">
                 <div className="flex items-center justify-between mb-1.5">
                   <StatusBadge value="DECLINE" />
-                  <span className="text-[11px] font-mono text-[#78716C]">Score 71+ / Rule</span>
+                  <span className="text-[11px] font-mono text-[#78716C]">Policy / Critical Safeguard</span>
                 </div>
                 <p className="text-xs text-[#57534E] leading-relaxed">
-                  High fraud risk detected. Recommends blocking the payment and automatically opens a fraud alert and investigation case.
+                  Issued only via enabled policy decline threshold, critical fallback safeguards, or bank controls. Never auto-confirms fraud (opens Alert &amp; Case).
                 </p>
               </div>
             </div>
