@@ -130,15 +130,16 @@ Both ML pipelines under `ml/` remain preserved unchanged:
 ## Local Setup Instructions
 
 ### 1. Prerequisites
-- Node.js (v20+)
+- Node.js (`^20.19.0` or `>=22.12.0`, per Vite `8.1.5` engine requirement in `frontend/package-lock.json`)
 - PostgreSQL (v17+)
 - Python (3.13+, optional for running the FastAPI ML server; backend falls back safely to deterministic rules when offline)
 
 ### 2. Environment Configuration
-Copy `backend/.env.example` to `backend/.env` and `frontend/.env.example` to `frontend/.env`, supplying strong unique secrets for `JWT_SECRET`, `API_KEY_PEPPER` (minimum 32 characters), optional `ML_INTERNAL_TOKEN` (mandatory if `ML_HOST` is non-loopback), and database credentials. Do not commit `.env` files.
+From the repository root, copy `backend/.env.example` to `backend/.env` and `frontend/.env.example` to `frontend/.env`, supplying strong unique secrets for `JWT_SECRET`, `API_KEY_PEPPER` (minimum 32 characters), optional `ML_INTERNAL_TOKEN` (mandatory if `ML_HOST` is non-loopback), and database credentials. Do not commit `.env` files.
 
-### 3. Database Migration & Seeding
+### 3. Database Migration & Seeding (Development DB)
 ```bash
+# Run from repository root:
 cd backend
 npm install
 npx prisma migrate deploy
@@ -150,22 +151,25 @@ node prisma/seed.js
 
 **FastAPI ML Inference Server (`http://127.0.0.1:5001`, Optional):**
 ```bash
-# Install / verify dependencies into existing ml/.venv:
+# Run all commands below from repository root so ml.service imports resolve:
+python3 -m venv ml/.venv
 ml/.venv/bin/pip install -r ml/requirements.txt
 
-# Start (from repository root so ml.service imports resolve):
+# Start FastAPI server:
 PYTHONPATH=. ML_HOST=127.0.0.1 ML_PORT=5001 ml/.venv/bin/python -m ml.service.app
 # Stop cleanly with Ctrl+C (SIGINT/SIGTERM)
 ```
 
 **Backend API Server:**
 ```bash
+# From repository root:
 cd backend
 npm run dev
 ```
 
 **Frontend Application:**
 ```bash
+# From repository root:
 cd frontend
 npm install
 npm run dev
@@ -177,23 +181,34 @@ npm run dev
 
 1. **Python FastAPI ML Tests (`pytest`):**
    ```bash
+   # From repository root:
    PYTHONPATH=. ml/.venv/bin/pytest -v -o cache_dir=/tmp/finguard_pytest_cache ml/tests/test_ml_service.py
    ```
 2. **Unit & Non-DB Security Tests:**
    ```bash
+   # From repository root:
    cd backend
    npm run test:unit
    ```
 3. **Database-Backed Integration, Policy & Concurrency Tests (Isolated Phase 3 DB Only):**
+   - **Important:** `npx prisma migrate deploy` reads `DATABASE_URL` from `backend/prisma/schema.prisma`, so setting `TEST_DATABASE_URL` alone does not override `backend/.env` as the migration target.
+   - **Never** run automated integration tests against `fin_guard_ai_dev` (`backend/tests/helpers/testDbGuard.js` blocks development and earlier-phase test databases).
+   - Use a shell subshell `( ... )` from the repository root so all overrides stay scoped to the test run and cannot persist in your normal shell:
    ```bash
-   cd backend
-   TEST_DATABASE_URL="postgresql://<db_user>:<db_password>@127.0.0.1:5432/fin_guard_ai_phase3_test?schema=public" \
-     npx prisma migrate deploy
-   TEST_DATABASE_URL="postgresql://<db_user>:<db_password>@127.0.0.1:5432/fin_guard_ai_phase3_test?schema=public" \
+   # From repository root (creates no persistent env/directory changes in your active shell):
+   (
+     cd backend && \
+     export DATABASE_URL="postgresql://<db_user>:<db_password>@127.0.0.1:5432/fin_guard_ai_phase3_test?schema=public" && \
+     export TEST_DATABASE_URL="$DATABASE_URL" && \
+     export PHASE3_TEST_DATABASE_URL="$DATABASE_URL" && \
+     npx prisma migrate deploy && \
+     npx prisma generate && \
      npm test
+   )
    ```
 4. **Frontend Lint & Production Build:**
    ```bash
+   # From repository root:
    cd frontend
    npm run lint
    npm run build
