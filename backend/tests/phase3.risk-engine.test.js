@@ -2281,4 +2281,291 @@ describe("FinGuard AI — Phase 3 ML Architecture, FastAPI & Hybrid Policy Verif
     const afterIdemRow = await prisma.idempotencyRecord.findUnique({ where: { id: idemRow.id } });
     assert.equal(afterIdemRow.responseBody.rawRiskScore, 85.42);
   });
+
+  it("P3-F01: Investigation backlog and alert lifecycle counts reconcile across all enums, filters, sandbox isolation, and dashboard parity", async () => {
+    const uniqueSuffix = `${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+    const windowAStart = "2028-01-01";
+    const windowAEnd = "2028-01-31";
+    const windowBStart = "2028-02-01";
+    const windowBEnd = "2028-02-28";
+
+    const inWindowADate = new Date("2028-01-15T12:00:00Z");
+    const inWindowBDate = new Date("2028-02-15T12:00:00Z");
+
+    const createdTxIds = [];
+    const createdAlertIds = [];
+    const createdCaseIds = [];
+
+    const insertLifecycleFixture = async ({
+      tag,
+      alertStatus,
+      caseStatus = null,
+      timestamp,
+      isSandbox = false,
+    }) => {
+      const tx = await prisma.transaction.create({
+        data: {
+          transactionId: `${isSandbox ? "SBX-" : ""}F01-${tag}-${uniqueSuffix}`,
+          referenceNumber: `REF-F01-${tag}-${uniqueSuffix}`,
+          senderAccountNumber: `F01-S-${uniqueSuffix}`,
+          receiverAccountNumber: `F01-R-${uniqueSuffix}`,
+          amount: new Prisma.Decimal("50000.00"),
+          currency: "INR",
+          transactionType: "UPI",
+          deviceType: "Mobile",
+          status: "REJECTED",
+          screeningDecision: "DECLINE",
+          paymentOutcome: "UNKNOWN",
+          ingestionSource: isSandbox ? "SANDBOX_PLAYGROUND" : "REALTIME_SCREENING",
+          isSandbox,
+          occurredAt: timestamp,
+          createdAt: timestamp,
+        },
+      });
+      createdTxIds.push(tx.id);
+      const alert = await prisma.alert.create({
+        data: {
+          transactionId: tx.id,
+          severity: "HIGH",
+          status: alertStatus,
+          generatedBy: "AI_MODEL",
+          reason: `F01 ${tag}`,
+          createdAt: timestamp,
+        },
+      });
+      createdAlertIds.push(alert.id);
+      if (caseStatus) {
+        const fc = await prisma.fraudCase.create({
+          data: {
+            caseNumber: `CASE-F01-${tag}-${uniqueSuffix}`,
+            alertId: alert.id,
+            priority: "HIGH",
+            status: caseStatus,
+            description: `F01 case ${tag}`,
+            openedAt: timestamp,
+            createdAt: timestamp,
+          },
+        });
+        createdCaseIds.push(fc.id);
+      }
+    };
+
+    try {
+      // Capture baseline unfiltered and window-filtered counts without deleting any pre-existing records
+      const [baseDash, baseRep, baseDashA, baseRepA, baseDashB, baseRepB] = await Promise.all([
+        req("/api/v1/dashboard/summary", { headers: { Authorization: `Bearer ${analystToken}` } }),
+        req("/api/v1/reports/summary", { headers: { Authorization: `Bearer ${analystToken}` } }),
+        req(`/api/v1/dashboard/summary?startDate=${windowAStart}&endDate=${windowAEnd}`, {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+        req(`/api/v1/reports/summary?startDate=${windowAStart}&endDate=${windowAEnd}`, {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+        req(`/api/v1/dashboard/summary?startDate=${windowBStart}&endDate=${windowBEnd}`, {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+        req(`/api/v1/reports/summary?startDate=${windowBStart}&endDate=${windowBEnd}`, {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+      ]);
+      for (const res of [baseDash, baseRep, baseDashA, baseRepA, baseDashB, baseRepB]) {
+        assert.equal(res.status, 200);
+      }
+      assert.equal(baseDash.data.data.pendingCases, baseRep.data.data.cases.open);
+      assert.equal(baseDash.data.data.resolvedCases, baseRep.data.data.cases.closed);
+      assert.equal(baseDash.data.data.openAlerts, baseRep.data.data.alerts.open);
+      assert.equal(baseDash.data.data.totalAlerts, baseRep.data.data.alerts.total);
+
+      // 1) Repro Scenario (Window A): OPEN = 1, UNDER_INVESTIGATION = 1, CLOSED = 0, CONFIRMED_FRAUD = 0; Alerts: OPEN = 1, IN_PROGRESS = 1
+      await insertLifecycleFixture({
+        tag: "A-OPEN",
+        alertStatus: "OPEN",
+        caseStatus: "OPEN",
+        timestamp: inWindowADate,
+      });
+      await insertLifecycleFixture({
+        tag: "A-UNDER-INV",
+        alertStatus: "IN_PROGRESS",
+        caseStatus: "UNDER_INVESTIGATION",
+        timestamp: inWindowADate,
+      });
+      // Sandbox records in same date window must stay completely excluded
+      await insertLifecycleFixture({
+        tag: "A-SBX",
+        alertStatus: "IN_PROGRESS",
+        caseStatus: "UNDER_INVESTIGATION",
+        timestamp: inWindowADate,
+        isSandbox: true,
+      });
+
+      const [repA, dashA] = await Promise.all([
+        req(`/api/v1/reports/summary?startDate=${windowAStart}&endDate=${windowAEnd}`, {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+        req(`/api/v1/dashboard/summary?startDate=${windowAStart}&endDate=${windowAEnd}`, {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+      ]);
+      assert.equal(repA.status, 200);
+      assert.equal(dashA.status, 200);
+      assert.equal(repA.data.data.cases.total - baseRepA.data.data.cases.total, 2);
+      assert.equal(repA.data.data.cases.open - baseRepA.data.data.cases.open, 2);
+      assert.equal(repA.data.data.cases.closed - baseRepA.data.data.cases.closed, 0);
+      assert.equal(
+        repA.data.data.cases.confirmedFraud - baseRepA.data.data.cases.confirmedFraud,
+        0
+      );
+      assert.equal(
+        repA.data.data.cases.confirmedFraudFeedback -
+          baseRepA.data.data.cases.confirmedFraudFeedback,
+        0
+      );
+      assert.equal(
+        repA.data.data.cases.conflictedFeedback - baseRepA.data.data.cases.conflictedFeedback,
+        0
+      );
+      assert.equal(repA.data.data.alerts.total - baseRepA.data.data.alerts.total, 2);
+      assert.equal(repA.data.data.alerts.open - baseRepA.data.data.alerts.open, 2);
+      assert.equal(repA.data.data.alerts.resolved - baseRepA.data.data.alerts.resolved, 0);
+      assert.equal(
+        repA.data.data.cases.open + repA.data.data.cases.closed,
+        repA.data.data.cases.total
+      );
+      assert.equal(
+        repA.data.data.alerts.open + repA.data.data.alerts.resolved,
+        repA.data.data.alerts.total
+      );
+      assert.equal(dashA.data.data.pendingCases - baseDashA.data.data.pendingCases, 2);
+      assert.equal(dashA.data.data.resolvedCases - baseDashA.data.data.resolvedCases, 0);
+      assert.equal(dashA.data.data.openAlerts - baseDashA.data.data.openAlerts, 2);
+      assert.equal(dashA.data.data.totalAlerts - baseDashA.data.data.totalAlerts, 2);
+      assert.equal(dashA.data.data.pendingCases, repA.data.data.cases.open);
+      assert.equal(dashA.data.data.resolvedCases, repA.data.data.cases.closed);
+      assert.equal(dashA.data.data.openAlerts, repA.data.data.alerts.open);
+      assert.equal(dashA.data.data.totalAlerts, repA.data.data.alerts.total);
+
+      // 2) Full enum coverage (Window B): all 4 AlertStatus & all 4 FraudCaseStatus values
+      await insertLifecycleFixture({
+        tag: "B-OPEN",
+        alertStatus: "OPEN",
+        caseStatus: "OPEN",
+        timestamp: inWindowBDate,
+      });
+      await insertLifecycleFixture({
+        tag: "B-INPROG-UNDERINV",
+        alertStatus: "IN_PROGRESS",
+        caseStatus: "UNDER_INVESTIGATION",
+        timestamp: inWindowBDate,
+      });
+      await insertLifecycleFixture({
+        tag: "B-RESOLVED-CLOSED",
+        alertStatus: "RESOLVED",
+        caseStatus: "CLOSED",
+        timestamp: inWindowBDate,
+      });
+      await insertLifecycleFixture({
+        tag: "B-FALSEPOS-CONFIRMED",
+        alertStatus: "FALSE_POSITIVE",
+        caseStatus: "CONFIRMED_FRAUD",
+        timestamp: inWindowBDate,
+      });
+      // Additional standalone FALSE_POSITIVE alert with no FraudCase
+      await insertLifecycleFixture({
+        tag: "B-FALSEPOS-ALERTONLY",
+        alertStatus: "FALSE_POSITIVE",
+        caseStatus: null,
+        timestamp: inWindowBDate,
+      });
+
+      const [repB, dashB] = await Promise.all([
+        req(`/api/v1/reports/summary?startDate=${windowBStart}&endDate=${windowBEnd}`, {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+        req(`/api/v1/dashboard/summary?startDate=${windowBStart}&endDate=${windowBEnd}`, {
+          headers: { Authorization: `Bearer ${analystToken}` },
+        }),
+      ]);
+      assert.equal(repB.status, 200);
+      assert.equal(dashB.status, 200);
+
+      // Cases: +4 total -> +2 unresolved (OPEN, UNDER_INVESTIGATION), +2 resolved (CLOSED, CONFIRMED_FRAUD), +1 CONFIRMED_FRAUD
+      assert.equal(repB.data.data.cases.total - baseRepB.data.data.cases.total, 4);
+      assert.equal(repB.data.data.cases.open - baseRepB.data.data.cases.open, 2);
+      assert.equal(repB.data.data.cases.closed - baseRepB.data.data.cases.closed, 2);
+      assert.equal(
+        repB.data.data.cases.confirmedFraud - baseRepB.data.data.cases.confirmedFraud,
+        1
+      );
+      assert.equal(
+        repB.data.data.cases.confirmedFraudFeedback -
+          baseRepB.data.data.cases.confirmedFraudFeedback,
+        0
+      );
+      assert.equal(
+        repB.data.data.cases.conflictedFeedback - baseRepB.data.data.cases.conflictedFeedback,
+        0
+      );
+      assert.equal(
+        repB.data.data.cases.open + repB.data.data.cases.closed,
+        repB.data.data.cases.total
+      );
+
+      // Alerts: +5 total -> +2 unresolved (OPEN, IN_PROGRESS), +3 resolved (1 RESOLVED, 2 FALSE_POSITIVE)
+      assert.equal(repB.data.data.alerts.total - baseRepB.data.data.alerts.total, 5);
+      assert.equal(repB.data.data.alerts.open - baseRepB.data.data.alerts.open, 2);
+      assert.equal(repB.data.data.alerts.resolved - baseRepB.data.data.alerts.resolved, 3);
+      assert.equal(
+        repB.data.data.alerts.open + repB.data.data.alerts.resolved,
+        repB.data.data.alerts.total
+      );
+
+      // Exact Dashboard <-> Reports parity and deltas under date filter
+      assert.equal(dashB.data.data.pendingCases - baseDashB.data.data.pendingCases, 2);
+      assert.equal(dashB.data.data.resolvedCases - baseDashB.data.data.resolvedCases, 2);
+      assert.equal(dashB.data.data.openAlerts - baseDashB.data.data.openAlerts, 2);
+      assert.equal(dashB.data.data.totalAlerts - baseDashB.data.data.totalAlerts, 5);
+      assert.equal(dashB.data.data.pendingCases, repB.data.data.cases.open);
+      assert.equal(dashB.data.data.resolvedCases, repB.data.data.cases.closed);
+      assert.equal(dashB.data.data.openAlerts, repB.data.data.alerts.open);
+      assert.equal(dashB.data.data.totalAlerts, repB.data.data.alerts.total);
+
+      // Verify unfiltered parity & deltas after inserting both operational windows (sandbox excluded)
+      const [afterDash, afterRep] = await Promise.all([
+        req("/api/v1/dashboard/summary", { headers: { Authorization: `Bearer ${analystToken}` } }),
+        req("/api/v1/reports/summary", { headers: { Authorization: `Bearer ${analystToken}` } }),
+      ]);
+      assert.equal(afterDash.status, 200);
+      assert.equal(afterRep.status, 200);
+      assert.equal(afterRep.data.data.cases.total - baseRep.data.data.cases.total, 6);
+      assert.equal(afterRep.data.data.cases.open - baseRep.data.data.cases.open, 4);
+      assert.equal(afterRep.data.data.cases.closed - baseRep.data.data.cases.closed, 2);
+      assert.equal(afterRep.data.data.cases.confirmedFraud - baseRep.data.data.cases.confirmedFraud, 1);
+      assert.equal(
+        afterRep.data.data.cases.confirmedFraudFeedback -
+          baseRep.data.data.cases.confirmedFraudFeedback,
+        0
+      );
+      assert.equal(
+        afterRep.data.data.cases.conflictedFeedback - baseRep.data.data.cases.conflictedFeedback,
+        0
+      );
+      assert.equal(afterRep.data.data.alerts.total - baseRep.data.data.alerts.total, 7);
+      assert.equal(afterRep.data.data.alerts.open - baseRep.data.data.alerts.open, 4);
+      assert.equal(afterRep.data.data.alerts.resolved - baseRep.data.data.alerts.resolved, 3);
+      assert.equal(afterDash.data.data.pendingCases, afterRep.data.data.cases.open);
+      assert.equal(afterDash.data.data.resolvedCases, afterRep.data.data.cases.closed);
+      assert.equal(afterDash.data.data.openAlerts, afterRep.data.data.alerts.open);
+      assert.equal(afterDash.data.data.totalAlerts, afterRep.data.data.alerts.total);
+    } finally {
+      if (createdCaseIds.length > 0) {
+        await prisma.fraudCase.deleteMany({ where: { id: { in: createdCaseIds } } });
+      }
+      if (createdAlertIds.length > 0) {
+        await prisma.alert.deleteMany({ where: { id: { in: createdAlertIds } } });
+      }
+      if (createdTxIds.length > 0) {
+        await prisma.transaction.deleteMany({ where: { id: { in: createdTxIds } } });
+      }
+    }
+  });
 });

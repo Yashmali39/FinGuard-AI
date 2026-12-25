@@ -1,6 +1,11 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../../lib/prisma.js";
 
+export const UNRESOLVED_ALERT_STATUSES = Object.freeze(["OPEN", "IN_PROGRESS"]);
+export const RESOLVED_ALERT_STATUSES = Object.freeze(["RESOLVED", "FALSE_POSITIVE"]);
+export const UNRESOLVED_CASE_STATUSES = Object.freeze(["OPEN", "UNDER_INVESTIGATION"]);
+export const RESOLVED_CASE_STATUSES = Object.freeze(["CLOSED", "CONFIRMED_FRAUD"]);
+
 const buildDateFilter = ({ startDate, endDate } = {}) => {
   if (!startDate && !endDate) return null;
   const range = {};
@@ -63,8 +68,10 @@ export const getExecutiveReport = async (query = {}) => {
     safeCount,
     totalAlerts,
     openAlerts,
+    resolvedAlerts,
     totalCases,
     openCases,
+    closedCases,
     confirmedCases,
     confirmedFraudFeedback,
     conflictedFeedback,
@@ -115,9 +122,19 @@ export const getExecutiveReport = async (query = {}) => {
       },
     }),
     prisma.alert.count({ where: alertWhere }),
-    prisma.alert.count({ where: { ...alertWhere, status: "OPEN" } }),
+    prisma.alert.count({
+      where: { ...alertWhere, status: { in: UNRESOLVED_ALERT_STATUSES } },
+    }),
+    prisma.alert.count({
+      where: { ...alertWhere, status: { in: RESOLVED_ALERT_STATUSES } },
+    }),
     prisma.fraudCase.count({ where: caseWhere }),
-    prisma.fraudCase.count({ where: { ...caseWhere, status: "OPEN" } }),
+    prisma.fraudCase.count({
+      where: { ...caseWhere, status: { in: UNRESOLVED_CASE_STATUSES } },
+    }),
+    prisma.fraudCase.count({
+      where: { ...caseWhere, status: { in: RESOLVED_CASE_STATUSES } },
+    }),
     prisma.fraudCase.count({
       where: { ...caseWhere, status: "CONFIRMED_FRAUD" },
     }),
@@ -163,7 +180,7 @@ export const getExecutiveReport = async (query = {}) => {
     alerts: {
       total: totalAlerts,
       open: openAlerts,
-      resolved: totalAlerts - openAlerts,
+      resolved: resolvedAlerts,
     },
     cases: {
       total: totalCases,
@@ -171,7 +188,7 @@ export const getExecutiveReport = async (query = {}) => {
       confirmedFraud: confirmedCases,
       confirmedFraudFeedback: confirmedFraudFeedback.length,
       conflictedFeedback: conflictedFeedback.length,
-      closed: totalCases - openCases,
+      closed: closedCases,
     },
   };
 };

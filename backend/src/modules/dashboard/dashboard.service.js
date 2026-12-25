@@ -1,5 +1,10 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../../lib/prisma.js";
+import {
+  UNRESOLVED_ALERT_STATUSES,
+  UNRESOLVED_CASE_STATUSES,
+  RESOLVED_CASE_STATUSES,
+} from "../reports/report.service.js";
 
 const buildDateFilter = ({ startDate, endDate } = {}) => {
   if (!startDate && !endDate) return null;
@@ -127,17 +132,17 @@ const dashboardSummary = async (query = {}) => {
     prisma.fraudCase.count({
       where: {
         ...caseWhere,
-        status: { notIn: ["CLOSED", "CONFIRMED_FRAUD"] },
+        status: { in: UNRESOLVED_CASE_STATUSES },
       },
     }),
     prisma.fraudCase.count({
       where: {
         ...caseWhere,
-        status: { in: ["CLOSED", "CONFIRMED_FRAUD"] },
+        status: { in: RESOLVED_CASE_STATUSES },
       },
     }),
     prisma.alert.count({
-      where: { ...alertWhere, status: "OPEN" },
+      where: { ...alertWhere, status: { in: UNRESOLVED_ALERT_STATUSES } },
     }),
     prisma.alert.count({ where: alertWhere }),
     prisma.transaction.groupBy({
