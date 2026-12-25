@@ -1,236 +1,207 @@
-# FinGuard AI — Enterprise Fraud Detection & Risk Operations Platform
+<div align="center">
 
-> **Self-hosted, single-tenant AI-powered transaction screening, risk analytics, fraud investigation, and secure banking integration platform.**
+# FinGuard AI
 
-> **Phase 3 Status (SANDBOX):** FinGuard AI separates Python FastAPI ML inference (`BankingRandomForestAdapter`, TreeSHAP explanations, artifact SHA-256 verification, versioned feature contract) from the Node.js verification-first hybrid `RiskPolicy` decision engine and verified-feedback model performance reporting. The deployment environment remains locked to **SANDBOX**; the temporary synthetic Random Forest model is not validated for production financial decisions.
+**Transaction screening and fraud investigation for a single bank**
 
----
+[How it works](#how-it-works) · [Run locally](#run-locally) · [Try a screening](#try-a-screening) · [Banking API](docs/api/banking-integration.md) · [Tests](#tests)
 
-## Product & Deployment Architecture (Single-Bank per Deployment)
+</div>
 
-FinGuard AI is designed as reusable enterprise software where **each customer bank operates its own independent FinGuard AI deployment** (frontend, backend API, PostgreSQL database, and ML inference service) inside its own infrastructure.
+FinGuard AI screens an INR payment before the bank processes it. It returns a recommendation, a risk score and the reasons behind the decision. The bank handles customer authentication and payment execution. Investigators can review alerts, trace the policy applied to a transaction and compare recommendations with verified feedback.
 
-- **One Bank per Deployment:** No multi-tenant `Institution` table, cross-tenant partitioning, or central FinGuard SaaS server is required or implemented.
-- **Multiple Internal Services Supported:** A single bank deployment can issue separate scoped `ApiCredential` records for internal channels such as its UPI Payment Service, Card Processing Service, Mobile Banking, and Internet Banking.
-- **Not a Banking Application:** FinGuard AI never maintains customer bank balances, opens bank accounts, authenticates banking customers, generates/verifies banking OTPs, or executes/settles payments.
+> [!IMPORTANT]
+> **Sandbox only.** The active Random Forest was trained on synthetic data. A score of 85 is a risk signal, not an 85% probability of fraud. The model has not been validated for live financial decisions.
 
-```text
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │            Customer Bank Internal Payment Services                  │
-  │   (UPI Switch, Card Gateway, Mobile Banking, Internet Banking)      │
-  └──────────┬────────────────────────┬──────────────────────┬──────────┘
-             │ POST /api/v1/          │ POST /api/v1/        │ POST /api/v1/
-             │ screening/evaluate     │ transactions/outcome │ transactions/feedback
-             │ (SCREENING_WRITE +     │ (OUTCOME_WRITE)      │ (FEEDBACK_WRITE)
-             │  Idempotency-Key)      │                      │
-             ▼                        ▼                      ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │               FinGuard AI Backend (Node.js / Express)               │
-  │  Scoped Service Auth (HMAC-SHA256) · Single-Process Rate Limiters   │
-  │  Lease-Backed PostgreSQL Idempotency · Audit & Request Telemetry    │
-  └───────────────┬─────────────────────────────────┬───────────────────┘
-                  │ HTTP FastAPI /predict (2s, 16 │ Fallback if offline/
-                  │ max concurrent, TreeSHAP)     │ degraded/unsupported
-                  ▼                                 ▼
-  ┌───────────────────────────────┐ ┌───────────────────────────────────┐
-  │ FastAPI ML Inference Service  │ │ Deterministic & Conservative Rules│
-  │ (RandomForestAdapter v1.0)    │ │ (RULES_FALLBACK_V1 / DEGRADED_V1) │
-  └───────────────┬───────────────┘ └───────────────┬───────────────────┘
-                  │ Continuous score + TreeSHAP     │ Rules score
-                  └────────────────┬────────────────┘
-                                   ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │        Node.js Versioned Hybrid RiskPolicy Decision Engine          │
-  │  Default SANDBOX Verification-First Policy (v1: Susp >= 31,         │
-  │  scoreBasedDeclineEnabled=false, DeclineThreshold=71):              │
-  ├───────────────────────┬───────────────────────┬─────────────────────┤
-  │  LOW_RISK -> APPROVE  │ SUSPECTED -> STEP_UP  │ Optional / Critical │
-  │     (Score 0–30)      │    (Score 31–100)     │ Safeguard -> DECLINE│
-  │ Status: SCREENED      │ Status: UNDER_REVIEW  │ Status: REJECTED    │
-  │ PaymentOutcome:       │ External bank handles │ Opens Alert & Case; │
-  │ UNKNOWN (bank-owned)  │ customer auth/OTP     │ Fraud label=UNKNOWN │
-  └───────────────────────┴───────────────────────┴─────────────────────┘
+## How it works
+
+A bank submits a payment using a scoped API key and an idempotency key. The backend derives features such as recent transaction activity, requests a score from the model and applies the active risk policy. If the model is unreachable or returns an incompatible result, deterministic rules take over.
+
+```mermaid
+flowchart TD
+    Bank["Bank payment service"] -->|Screen payment| API["Node.js · Express API"]
+    API -->|Request score| ML["FastAPI · Random Forest"]
+    ML -->|Score and explanation| Policy["Versioned risk policy"]
+    API -->|ML unavailable or incompatible| Rules["Fallback rules"]
+    Rules --> Policy
+    Policy -->|Recommendation| Bank
+    Policy -->|Save assessment| DB[("PostgreSQL")]
+    Bank -->|Outcome and verified feedback| API
+    API -->|Reconcile records| DB
+    UI["React investigation console"] <-->|Review and triage| API
 ```
 
----
+### What a score of 85 means
 
-## Implemented Capabilities
+The default policy asks the bank to verify a suspicious payment. An administrator can enable score-based declines and choose a threshold. The same score can therefore lead to different recommendations.
 
-### Phase 1 (Completed)
-- Removal of bundled dummy banking application, `BankAccount` table, and OTP simulation.
-- Decoupled transaction lifecycle separating `ScreeningDecision`, `TransactionStatus`, and `PaymentOutcome`.
-- Fraud alert triage (`/api/v1/alerts`), investigation cases and analyst notes (`/api/v1/cases`), reports (`/api/v1/reports`), and employee RBAC (`ADMIN`, `MANAGER`, `ANALYST`).
+| Risk score | Default policy | With declines enabled at 71 |
+| --- | --- | --- |
+| 0–30 | `APPROVE` | `APPROVE` |
+| 31–70 | `STEP_UP` | `STEP_UP` |
+| 71–100 | `STEP_UP` | `DECLINE` |
 
-### Phase 2 (Implemented)
-1. **Single-Bank Configuration (`/api/v1/integration/config`)**
-   - PostgreSQL-enforced singleton `BankConfig` (`UNIQUE` + `CHECK("singletonKey" = 'DEFAULT')`) managed exclusively by `ADMIN`.
-   - Locked `SANDBOX` environment and explicit activation/deactivation controls (pausing screening blocks new `/screening/evaluate` calls while preserving outcome/feedback reconciliation).
-   - Validated optional `notificationEndpoint` field explicitly marked deferred & inactive in Phase 2 (zero outbound HTTP requests).
-2. **Service-to-Service API Credentials (`/api/v1/integration/credentials`)**
-   - High-entropy `fg_test_<keyId>_<secret>` credentials stored strictly as keyed **HMAC-SHA256** digests (`API_KEY_PEPPER`) and verified in constant time.
-   - Least-privilege scopes: `SCREENING_WRITE`, `OUTCOME_WRITE`, `FEEDBACK_WRITE`.
-   - One-time secret reveal on creation/rotation, immediate invalidation on rotation/revocation, and complete separation from human JWT auth.
-3. **Standardized Screening & Concurrency-Safe Idempotency (`POST /api/v1/screening/evaluate`)**
-   - Strict Zod contract (INR-only in Phase 2, deterministic `hour` derivation in `SCREENING_HOUR_TIMEZONE`, server-derived velocity over inclusive `[occurredAt - 60m, occurredAt]` snapshot excluding self and committed duplicates, `null` for omitted optional metadata, prohibited sensitive/outcome fields).
-   - Lease-backed PostgreSQL `IdempotencyRecord` preventing duplicate transactions/assessments/alerts/cases across concurrent retries, credential rotation, and abandoned processing lease takeovers.
-4. **Payment Outcome & Verified Fraud Feedback (`/api/v1/transactions/outcome`, `/api/v1/transactions/feedback`)**
-   - Row-locked (`FOR UPDATE`) outcome state transitions with `PaymentOutcomeEvent` history, stale-event rejection, and discrepancy detection.
-   - Verified `FraudFeedback` persistence preserving original ML predictions and flagging conflicting labels (`hasConflict = true`) for Phase 4 adjudication.
-5. **Sandbox Playground, Telemetry, Audit Trail & Security Hardening**
-   - Isolated `ADMIN`-only sandbox playground (`POST /api/v1/screening/sandbox/evaluate`, `SBX-` prefix, `isSandbox = true`).
-   - Immutable `AuditLog` (`/api/v1/audit-logs`) and sanitized `IntegrationRequestLog` (`/api/v1/integration/logs`).
-   - Strict configurable CORS (`ALLOWED_ORIGINS`), single-process rate limiting (`express-rate-limit`), historical CSV import isolation (`HISTORICAL_IMPORT`), UUID-based `FraudCase` identifiers, accurate F07 dashboard metrics, and `TEST_DATABASE_URL` test database safety guard.
+A critical fallback safeguard can also recommend a decline. **A decline does not confirm fraud.** The screening recommendation, bank-reported payment outcome and verified fraud label are recorded separately.
 
-### Phase 3 (Implemented)
-1. **FastAPI + Uvicorn ML Inference Microservice (`ml/service/`)**
-   - Lifespan startup loading via pluggable `BaseModelAdapter` (`BankingRandomForestAdapter`) with mandatory pre-deserialization SHA-256 verification against a trusted manifest.
-   - Internal endpoints: `GET /health`, `GET /health/live`, `GET /health/ready`, `GET /model/info`, `POST /predict` (localhost-bound by default, bounded concurrency semaphore, Pydantic strict schema, optional `X-ML-Internal-Token` trust header).
-   - Preserves both protected ML pipelines (`ml/notebooks/01_data_preparation.ipynb`, `ml/models/final_xgboost_model.json`, `ml/models/threshold.json`, `ml/models/banking_fraud_pipeline.joblib`, `ml/models/banking_feature_meta.json`, `ml/training/train_banking_model.py`) unchanged.
-2. **Versioned Feature Contract (`banking_features_v1.0`) & Vocabulary Safeguards**
-   - Documents all 9 features, ownership, bounds, and exact trained categorical vocabularies (`transactionType`: `CARD, IMPS, NEFT, RTGS, UPI`; `deviceType`: `ATM, Mobile, POS, Web`).
-   - Preserves existing external API `deviceType` values (`Mobile, Desktop, Tablet`) and routes unsupported model categories (`Desktop`, `Tablet`) through conservative degraded evaluation (`MODEL_FEATURE_UNSUPPORTED_CATEGORY`) without remapping or fabricating values.
-3. **Node.js Versioned Hybrid RiskPolicy Engine (`/api/v1/policies`, Risk Policy UI)**
-   - PostgreSQL-backed immutable policy versions + singleton active-policy state (`RiskPolicyState` + DB triggers & `CHECK` constraints), `ADMIN`-only updates/restorations, and per-screening policy snapshots.
-   - Verification-first SANDBOX default (`suspicionThreshold=31`, `scoreBasedDeclineEnabled=false`, `declineThreshold=71`): ML scores `0–30` classify as `LOW_RISK` (`APPROVE`), and `31–100` classify as `SUSPECTED` (`STEP_UP`). Optional score-based `DECLINE` never auto-labels confirmed fraud (`verifiedFraudLabel: UNKNOWN`).
-4. **Genuine TreeSHAP Explainability & Model Performance Monitoring**
-   - Computes class-1 TreeSHAP feature attributions mapped back from one-hot encoded columns to source features for internal UI inspection (`Transactions`, `ApiPlayground`) while isolating explanation failures from valid predictions and omitting granular SHAP arrays from external banking responses.
-   - New `GET /api/v1/reports/model-performance` endpoint and Reports panel computing classification metrics strictly from non-conflicting verified `FraudFeedback` on operational `REALTIME_SCREENING` ML assessments.
+Each assessment retains its policy version. Restoring a policy creates a new version, and replaying an earlier request returns its original assessment.
 
----
+### Inside the console
 
-## Technology Stack
+| Workspace | What you can do |
+| --- | --- |
+| Transactions | Inspect scores, reason codes, evaluation sources and TreeSHAP feature contributions when available. |
+| Alerts and investigations | Triage alerts, review assigned cases and record investigation notes. Cases under investigation remain in the open backlog. |
+| Risk policy | Preview threshold changes, activate a policy with an audit reason and restore a historical configuration. |
+| Reports | Compare screening decisions with payment outcomes. Classification metrics use eligible ML assessments with verified, non-conflicting feedback. |
+| Bank integration | Manage scoped credentials, review request and audit logs, and submit isolated playground requests. |
 
-- **Frontend:** React 19, Vite, Tailwind CSS v4, Recharts, Axios, React Router
-- **Backend:** Node.js, Express.js 5, Prisma ORM, Zod, JWT (`jsonwebtoken`), `bcrypt`, `express-rate-limit`
-- **Database:** PostgreSQL
-- **Machine Learning:** Python 3.13, FastAPI, Uvicorn, Pydantic v2, Scikit-learn, SHAP (`TreeExplainer`), XGBoost, Pandas, Joblib
+## Run locally
 
----
+Use **Node.js** `^20.19.0` or `>=22.12.0`, **PostgreSQL 17+** and **Python 3.13** for ML inference. You can run the API and console without Python to explore fallback behavior.
 
-## Machine Learning Pipelines & Limitations
+Run each command block from the repository root in a Bash or Zsh terminal.
 
-Both ML pipelines under `ml/` remain preserved unchanged:
+### 1. Configure the environment
 
-1. **Pipeline A — Original IEEE-CIS XGBoost Pipeline (`ml/notebooks/01_data_preparation.ipynb`, `ml/models/final_xgboost_model.json`, `ml/models/threshold.json`):** Original research pipeline preserved unchanged and inactive.
-2. **Pipeline B — Temporary Synthetic Random Forest Pipeline (`ml/training/train_banking_model.py`, `ml/models/banking_fraud_pipeline.joblib`, `ml/models/banking_feature_meta.json`, served via `ml/service/app.py`):**
-   - **Limitation:** Trained on synthetic data for integration demonstration only; **not validated for real-world financial fraud decisions**. Raw `fraudProbability` outputs are uncalibrated synthetic tree probabilities (`calibratedProbability: false`).
-   - **Adding Future Replaceable Models:** Implement a subclass of `BaseModelAdapter` in `ml/service/adapters/`, register its trusted artifact checksums in `ml/service/config.py`, and activate via `ML_ACTIVE_MODEL`.
+On a fresh checkout, create local configuration files without overwriting existing ones.
 
----
-
-## Documentation Index
-
-- [Single-Bank & Phase 3 Hybrid Architecture](docs/architecture/phase-2-integration.md)
-- [Banking Integration API Guide](docs/api/banking-integration.md)
-- [OpenAPI 3.0 Specification](docs/api/openapi.yaml)
-- [API Credential Security & Rotation](docs/security/api-credentials.md)
-
----
-
-## Local Setup Instructions
-
-### 1. Prerequisites
-- Node.js (`^20.19.0` or `>=22.12.0`, per Vite `8.1.5` engine requirement in `frontend/package-lock.json`)
-- PostgreSQL (v17+)
-- Python (3.13+, optional for running the FastAPI ML server; backend falls back safely to deterministic rules when offline)
-
-### 2. Environment Configuration
-From the repository root, copy `backend/.env.example` to `backend/.env` and `frontend/.env.example` to `frontend/.env`, supplying strong unique secrets for `JWT_SECRET`, `API_KEY_PEPPER` (minimum 32 characters), optional `ML_INTERNAL_TOKEN` (mandatory if `ML_HOST` is non-loopback), and database credentials. Do not commit `.env` files.
-
-### 3. Database Migration & Seeding (Development DB)
 ```bash
-# Run from repository root:
-cd backend
-npm install
-npx prisma migrate deploy
-npx prisma generate
-node prisma/seed.js
+cp -n backend/.env.example backend/.env
+cp -n frontend/.env.example frontend/.env
 ```
 
-### 4. Start Services
+In `backend/.env`, replace the database and admin placeholders. Generate separate random values for `JWT_SECRET` and `API_KEY_PEPPER` by running `openssl rand -hex 32` twice. Keep both environment files out of Git.
 
-**FastAPI ML Inference Server (`http://127.0.0.1:5001`, Optional):**
+- Set `DATABASE_URL` to your local development database and `TEST_DATABASE_URL` to the separate local test database named in [the backend template](backend/.env.example). Create both databases with your PostgreSQL role if needed.
+- Set `HOST=127.0.0.1` for local use. Leave `ML_INTERNAL_TOKEN` empty for an unauthenticated loopback setup. For a non-loopback ML host, configure the same secret in the API and ML processes.
+- The frontend uses `VITE_API_BASE_URL=http://localhost:3000/api/v1` by default.
+
+### 2. Install dependencies and initialize the development database
+
+Check that `DATABASE_URL` points to the intended local database before applying migrations. The seed creates demo users and sample records. Keep the seeded instance private.
+
 ```bash
-# Run all commands below from repository root so ml.service imports resolve:
+(cd backend && npm ci && npx prisma migrate deploy && npx prisma generate && node prisma/seed.js)
+(cd frontend && npm ci)
+```
+
+### 3. Start the services
+
+Use a separate terminal for each service. Start the optional ML service first for model-backed screening.
+
+**ML inference** · [Readiness](http://127.0.0.1:5001/health/ready)
+
+```bash
 python3 -m venv ml/.venv
 ml/.venv/bin/pip install -r ml/requirements.txt
-
-# Start FastAPI server:
 PYTHONPATH=. ML_HOST=127.0.0.1 ML_PORT=5001 ml/.venv/bin/python -m ml.service.app
-# Stop cleanly with Ctrl+C (SIGINT/SIGTERM)
 ```
 
-**Backend API Server:**
+**Backend API** · [Readiness](http://127.0.0.1:3000/health/ready)
+
 ```bash
-# From repository root:
-cd backend
-npm run dev
+cd backend && npm run dev
 ```
 
-**Frontend Application:**
+**Web console** · [Open localhost:5173](http://localhost:5173)
+
 ```bash
-# From repository root:
-cd frontend
-npm install
-npm run dev
+cd frontend && npm run dev
 ```
 
----
+The backend can report `ready: true` and `degradedMode: true` together. Check the `ml` section of its readiness response to see whether model inference is available.
 
-## Testing & Verification
+## Try a screening
 
-1. **Python FastAPI ML Tests (`pytest`):**
-   ```bash
-   # From repository root:
-   PYTHONPATH=. ml/.venv/bin/pytest -v -o cache_dir=/tmp/finguard_pytest_cache ml/tests/test_ml_service.py
-   ```
-2. **Unit & Non-DB Security Tests:**
-   ```bash
-   # From repository root:
-   cd backend
-   npm run test:unit
-   ```
-3. **Database-Backed Integration, Policy & Concurrency Tests (Isolated Phase 3 DB Only):**
-   - **Important:** `npx prisma migrate deploy` reads `DATABASE_URL` from `backend/prisma/schema.prisma`, so setting `TEST_DATABASE_URL` alone does not override `backend/.env` as the migration target.
-   - **Never** run automated integration tests against `fin_guard_ai_dev` (`backend/tests/helpers/testDbGuard.js` blocks development and earlier-phase test databases).
-   - Use a shell subshell `( ... )` from the repository root so all overrides stay scoped to the test run and cannot persist in your normal shell:
-   ```bash
-   # From repository root (creates no persistent env/directory changes in your active shell):
-   (
-     cd backend && \
-     export DATABASE_URL="postgresql://<db_user>:<db_password>@127.0.0.1:5432/fin_guard_ai_phase3_test?schema=public" && \
-     export TEST_DATABASE_URL="$DATABASE_URL" && \
-     export PHASE3_TEST_DATABASE_URL="$DATABASE_URL" && \
-     npx prisma migrate deploy && \
-     npx prisma generate && \
-     npm test
-   )
-   ```
-4. **Frontend Lint & Production Build:**
-   ```bash
-   # From repository root:
-   cd frontend
-   npm run lint
-   npm run build
-   ```
+1. Sign in with the admin email and password configured before seeding. Open **Administration → API Playground**.
+2. Use the generated transaction ID and idempotency key. Enter ₹1,500, select **UPI** and **Mobile**, and submit the sandbox screening.
+3. Inspect the recommendation, policy version and evaluation source. With ML online, look for the features that raised or lowered the score.
+4. Submit the identical request again. The replay should return the same assessment ID. Change only the amount and reuse the key to see an HTTP `409` conflict.
 
----
+Playground records stay separate from operational dashboard totals and bank transaction velocity. The playground uses the admin session, so you can try it without issuing a service key.
 
-## Known Limitations (Phase 3)
+## Integrate a bank service
 
-- **Environment Locked to SANDBOX:** The temporary Random Forest model (`banking_fraud_rf`) is trained on synthetic data and produces uncalibrated probabilities (`calibratedProbability: false`); production banking deployment remains disabled.
-- **Device Vocabulary Mismatch (`Desktop` / `Tablet`):** External API callers may pass `Desktop` or `Tablet`, which are outside the frozen model's trained categories (`ATM`, `Mobile`, `POS`, `Web`) and therefore route cleanly through conservative degraded evaluation (`MODEL_FEATURE_UNSUPPORTED_CATEGORY`) until a retrained future model adapter supports them.
-- **Single-Process Rate Limiting & Deferred Webhooks:** Phase 5 will introduce Redis-backed distributed rate limiting, transactional outbox, and durable webhook delivery.
-- **Feedback Bias & Investigation State Machine:** Supervised model performance metrics depend on incomplete/selectively investigated feedback (`Insufficient verified feedback` displayed when undefined); Phase 4 covers advanced investigation state-transition enforcement and conflict adjudication UI.
+A deployment serves one bank. Each payment channel can use its own credential. Enable the bank integration and grant each credential only the scopes it needs. Keep service secrets on the bank backend.
 
----
+| Endpoint | Required scope | Purpose |
+| --- | --- | --- |
+| `POST /api/v1/screening/evaluate` | `SCREENING_WRITE` | Screen a payment before execution. Include an `Idempotency-Key`. |
+| `POST /api/v1/transactions/outcome` | `OUTCOME_WRITE` | Report what happened to the payment. |
+| `POST /api/v1/transactions/feedback` | `FEEDBACK_WRITE` | Submit verified fraud or legitimacy evidence. |
 
-## Development Roadmap
+<details>
+<summary>Example screening response · selected fields</summary>
 
-1. **Phase 1 (Completed):** Architecture cleanup, dummy banking removal, database decoupling, and UI redesign.
-2. **Phase 2 (Completed):** Single-bank configuration, scoped API credentials, lease-backed idempotency, payment outcomes, fraud feedback, and audit/integration logging.
-3. **Phase 3 (Implemented):** FastAPI ML microservice, model adapter & versioned feature contract, TreeSHAP explanations, configurable hybrid `RiskPolicy`, and verified-feedback performance monitoring.
-4. **Phase 4 (Planned):** Advanced fraud investigation state-transition policies, feedback adjudication UI, and reporting enhancements.
-5. **Phase 5 (Planned):** Redis, BullMQ, transactional outbox, durable webhook delivery, distributed rate limiting, and containerization.
-6. **Phase 6 (Planned):** CI/CD, versioned Docker releases, container registry distribution, and deployment verification.
-7. **Phase 7 (Planned):** Separate external dummy banking demonstration application consuming FinGuard AI's packaged release.
+```json
+{
+  "success": true,
+  "data": {
+    "riskScore": 48,
+    "riskClassification": "SUSPECTED",
+    "screeningDecision": "STEP_UP",
+    "requiresAuth": true,
+    "paymentOutcome": "UNKNOWN",
+    "verifiedFraudLabel": "UNKNOWN",
+    "calibratedProbability": false
+  }
+}
+```
+
+The bank can request additional authentication while the payment outcome and fraud label remain unknown.
+
+</details>
+
+[Request examples and retries](docs/api/banking-integration.md) · [OpenAPI specification](docs/api/openapi.yaml) · [Credential rotation](docs/security/api-credentials.md)
+
+## Repository guide
+
+| Directory | Implementation |
+| --- | --- |
+| [frontend/src](frontend/src) | React, Vite, Tailwind CSS and Recharts. Start with the [routes](frontend/src/App.jsx). |
+| [backend/src/modules](backend/src/modules) | Express services for screening, policy evaluation, investigations and reporting. |
+| [backend/prisma](backend/prisma) | PostgreSQL schema, migrations and development seed. |
+| [ml/service](ml/service) | FastAPI inference, model adapters, feature validation and TreeSHAP explanations. |
+| [ml/training](ml/training) | Training code for the synthetic banking model. The IEEE-CIS XGBoost research model is inactive. |
+
+The ML service verifies model artifacts against trusted checksums before loading them. The banking API accepts `Desktop` and `Tablet`, but those categories are outside the active model’s vocabulary and trigger conservative rules. Rate limits apply within a single backend process.
+
+## Tests
+
+**Backend unit tests and frontend checks**
+
+```bash
+(cd backend && npm run test:unit)
+(cd frontend && npm run lint && npm run build)
+```
+
+**ML service**
+
+```bash
+PYTHONPATH=. ml/.venv/bin/pytest -v ml/tests/test_ml_service.py
+ml/.venv/bin/pip check
+```
+
+**Database-backed integration tests**
+
+> [!WARNING]
+> Use only the isolated local test database in [backend/.env.example](backend/.env.example). Never run integration tests against `fin_guard_ai_dev`. Prisma reads `DATABASE_URL` for migrations.
+
+The subshell below validates the test database with the repository’s [database guard](backend/tests/helpers/testDbGuard.js) before running Prisma. The override ends when the subshell exits.
+
+```bash
+(
+  set -e
+  cd backend
+  test_url=$(DOTENV_CONFIG_QUIET=true node --input-type=module -e '
+    import { assertSafeTestEnvironment } from "./tests/helpers/testDbGuard.js";
+    assertSafeTestEnvironment();
+    process.stdout.write(process.env.TEST_DATABASE_URL);
+  ')
+  test -n "$test_url"
+  export DATABASE_URL="$test_url" TEST_DATABASE_URL="$test_url"
+  npx prisma migrate deploy
+  npx prisma generate
+  npm test
+)
+```
