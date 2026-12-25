@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="480" viewBox="0 0 1120 480" font-family="Arial, sans-serif">
+  <title>FinGuard AI sandbox screening</title>
+  <desc>A ₹45,000 UPI transfer receives a risk score of 88. The verification-first policy recommends additional authentication. Fraud remains unconfirmed.</desc>
+  <rect width="1120" height="480" rx="22" fill="#f3efec"/>
+  <svg x="30" y="22" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="40" height="40">
+  <rect width="64" height="64" rx="16" fill="#801d21"/>
+  <path d="M32 10 50 17V31Q50 46 32 54Q14 46 14 31V17Z" fill="none" stroke="#fff" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="m24 31 6 6 11-12" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+  <text x="83" y="50" fill="#271f20" font-size="24" font-weight="bold">FinGuard AI</text>
+  <text x="1088" y="49" text-anchor="end" font-size="16" letter-spacing="2" fill="#805254" font-weight="bold">SANDBOX  /  UPI</text>
+  <rect x="28" y="82" width="518" height="370" rx="15" fill="#181e2b"/>
+  <rect x="574" y="82" width="518" height="370" rx="15" fill="#fff" stroke="#ddd3cf"/>
+  <g font-size="18" font-weight="bold">
+    <text x="56" y="125" fill="#80e6c3">POST</text>
+    <text x="121" y="125" fill="#f5f8ff" font-family="monospace">/api/v1/screening/sandbox/evaluate</text>
+    <text x="602" y="125" fill="#28242a">Screening result</text>
+    <text x="1064" y="125" fill="#12785b" text-anchor="end">200 OK</text>
+  </g>
+  <path d="M56 148H518" stroke="#3b4354"/>
+  <path d="M602 148H1064M602 269H1064" stroke="#ebe5e3"/>
+  <g font-family="monospace" font-size="19" fill="#d7e4fa">
+    <text x="56" y="178">{</text>
+    <text x="78" y="203">"amount": <tspan fill="#8ee4cd">"45000.00"</tspan>,</text>
+    <text x="78" y="228">"currency": <tspan fill="#8ee4cd">"INR"</tspan>,</text>
+    <text x="78" y="253">"transactionType": <tspan fill="#8ee4cd">"UPI"</tspan>,</text>
+    <text x="78" y="278">"deviceType": <tspan fill="#8ee4cd">"Mobile"</tspan>,</text>
+    <text x="78" y="303">"context": <tspan fill="#8ee4cd">{</tspan></text>
+    <text x="100" y="328">"isForeignIp": <tspan fill="#8ee4cd">true</tspan>,</text>
+    <text x="100" y="353">"locationMismatch": <tspan fill="#8ee4cd">true</tspan></text>
+    <text x="78" y="378">}</text>
+    <text x="56" y="403">}</text>
+  </g>
+  <text x="56" y="430" font-size="15" fill="#aab9cf">Selected request fields</text>
+  <circle cx="560" cy="267" r="23" fill="#801d21"/>
+  <path d="M550 267h20m-8-8 8 8-8 8" fill="none" stroke="white" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="602" y="213" font-weight="bold" font-size="48" fill="#25212a">88<tspan font-size="22" fill="#726d73"> / 100</tspan></text>
+  <rect x="927" y="173" width="137" height="43" rx="21" fill="#fff0cc"/>
+  <text x="995" y="201" text-anchor="middle" fill="#884800" font-size="19" font-weight="bold">STEP UP</text>
+  <rect x="602" y="234" width="462" height="10" rx="5" fill="#eeeae7"/>
+  <rect x="602" y="234" width="407" height="10" rx="5" fill="#dc820d"/>
+  <g font-size="19" fill="#29242b">
+    <text x="602" y="304" font-weight="bold">Request additional verification</text>
+    <text x="602" y="334" fill="#57545c">Foreign IP and location mismatch reported.</text>
+    <text x="602" y="382" fill="#716973">Policy</text>
+    <text x="1064" y="382" text-anchor="end" font-weight="bold">Verification-first · v3</text>
+    <text x="602" y="419" fill="#716973">Confirmed fraud</text>
+    <text x="1064" y="419" text-anchor="end" font-weight="bold">Unknown</text>
+  </g>
+</svg>
