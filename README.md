@@ -1,59 +1,49 @@
-<div align="center">
+<h1 align="center"><img src="docs/images/shield.svg" width="38" alt=""> FinGuard AI</h1>
 
-# FinGuard AI
+<p align="center"><strong>Explainable transaction screening and fraud investigation for banking teams</strong></p>
 
-**Transaction screening and fraud investigation for a single bank**
+<p align="center">
+  <a href="https://github.com/Yashmali39/FinGuard-AI/tags"><img alt="Version 0.4.0" src="https://img.shields.io/badge/version-0.4.0-801d21"></a>
+  <a href="#try-a-screening"><img alt="Environment sandbox" src="https://img.shields.io/badge/environment-sandbox-B45309"></a>
+  <a href="docs/api/openapi.yaml"><img alt="OpenAPI specification" src="https://img.shields.io/badge/API-OpenAPI-13795B"></a>
+  <a href="ml/service"><img alt="Model Random Forest" src="https://img.shields.io/badge/model-Random%20Forest-2563A6"></a>
+  <a href="#how-it-works"><img alt="Explanations TreeSHAP" src="https://img.shields.io/badge/explanations-TreeSHAP-7353A2"></a>
+</p>
 
-[How it works](#how-it-works) · [Run locally](#run-locally) · [Try a screening](#try-a-screening) · [Banking API](docs/api/banking-integration.md) · [Tests](#tests)
+**FinGuard AI** screens payments for a single bank and recommends approval, extra verification or a decline. FinGuard combines a machine learning score with the bank’s risk policy and saves the reasons for each decision. The bank handles customer authentication and payment execution. Investigators can follow a flagged payment from its first screening through case review and verified feedback.
 
-</div>
+<p align="center">
+  <strong><a href="#run-locally">Run locally</a> &nbsp;·&nbsp; <a href="#try-a-screening">Screen a payment</a> &nbsp;·&nbsp; <a href="docs/api/banking-integration.md">Explore the API</a> &nbsp;·&nbsp; <a href="#how-it-works">See the architecture</a></strong>
+</p>
 
-FinGuard AI screens an INR payment before the bank processes it. It returns a recommendation, a risk score and the reasons behind the decision. The bank handles customer authentication and payment execution. Investigators can review alerts, trace the policy applied to a transaction and compare recommendations with verified feedback.
+![A sandbox UPI request for ₹45,000 and the resulting 88 out of 100 score with a step-up recommendation](docs/images/screening.svg)
+
+*In this sandbox example, the bank receives a request for additional verification. The payment outcome and fraud label remain unknown.*
 
 > [!IMPORTANT]
-> **Sandbox only.** The active Random Forest was trained on synthetic data. A score of 85 is a risk signal, not an 85% probability of fraud. The model has not been validated for live financial decisions.
+> **Sandbox only.** The Random Forest was trained on synthetic data. Its score measures suspicion on a 0–100 scale and cannot be interpreted as a calibrated probability of fraud. The model has not been validated for live payments.
 
-## How it works
+## Start here
 
-A bank submits a payment using a scoped API key and an idempotency key. The backend derives features such as recent transaction activity, requests a score from the model and applies the active risk policy. If the model is unreachable or returns an incompatible result, deterministic rules take over.
-
-```mermaid
-flowchart TD
-    Bank["Bank payment service"] -->|Screen payment| API["Node.js · Express API"]
-    API -->|Request score| ML["FastAPI · Random Forest"]
-    ML -->|Score and explanation| Policy["Versioned risk policy"]
-    API -->|ML unavailable or incompatible| Rules["Fallback rules"]
-    Rules --> Policy
-    Policy -->|Recommendation| Bank
-    Policy -->|Save assessment| DB[("PostgreSQL")]
-    Bank -->|Outcome and verified feedback| API
-    API -->|Reconcile records| DB
-    UI["React investigation console"] <-->|Review and triage| API
-```
-
-### What a score of 85 means
-
-The default policy asks the bank to verify a suspicious payment. An administrator can enable score-based declines and choose a threshold. The same score can therefore lead to different recommendations.
-
-| Risk score | Default policy | With declines enabled at 71 |
-| --- | --- | --- |
-| 0–30 | `APPROVE` | `APPROVE` |
-| 31–70 | `STEP_UP` | `STEP_UP` |
-| 71–100 | `STEP_UP` | `DECLINE` |
-
-A critical fallback safeguard can also recommend a decline. **A decline does not confirm fraud.** The screening recommendation, bank-reported payment outcome and verified fraud label are recorded separately.
-
-Each assessment retains its policy version. Restoring a policy creates a new version, and replaying an earlier request returns its original assessment.
-
-### Inside the console
-
-| Workspace | What you can do |
+| I want to… | Start with |
 | --- | --- |
-| Transactions | Inspect scores, reason codes, evaluation sources and TreeSHAP feature contributions when available. |
-| Alerts and investigations | Triage alerts, review assigned cases and record investigation notes. Cases under investigation remain in the open backlog. |
-| Risk policy | Preview threshold changes, activate a policy with an audit reason and restore a historical configuration. |
-| Reports | Compare screening decisions with payment outcomes. Classification metrics use eligible ML assessments with verified, non-conflicting feedback. |
-| Bank integration | Manage scoped credentials, review request and audit logs, and submit isolated playground requests. |
+| Explore the console on my laptop | [Local setup](#run-locally) |
+| Send a payment and retry it safely | [API Playground walkthrough](#try-a-screening) |
+| Understand why a high score can trigger verification | [Compare risk policies](#what-a-score-of-85-means) |
+| Connect a payment service | [Banking API](#integrate-a-bank-service) · [Credential rotation](docs/security/api-credentials.md) |
+| Trace a decision through the code | [Repository guide](#repository-guide) |
+| Check the API, model and frontend | [Test commands](#tests) |
+
+## Why FinGuard AI?
+
+| Question | How FinGuard handles it |
+| --- | --- |
+| **Why was a payment flagged?** | Investigators can inspect reason codes and, when available, TreeSHAP contributions showing which features raised or lowered the model score. |
+| **What if a request times out?** | A retry with the same key and payload returns the saved assessment. Reusing the key with a changed payload returns HTTP `409`. |
+| **What if the model goes offline?** | The backend applies deterministic rules and marks the assessment as a fallback. The readiness endpoint reports degraded operation. |
+| **Which policy made the decision?** | Administrators can preview thresholds, activate a policy with an audit reason and restore an earlier configuration. Each assessment retains its original policy version. |
+| **What still needs investigation?** | Analysts can triage alerts and add case notes. Both the dashboard and reports count cases under investigation as open. |
+| **How is accuracy measured?** | Reports use eligible ML assessments with verified, non-conflicting feedback. A declined payment alone cannot establish fraud. |
 
 ## Run locally
 
@@ -120,6 +110,38 @@ The backend can report `ready: true` and `degradedMode: true` together. Check th
 
 Playground records stay separate from operational dashboard totals and bank transaction velocity. The playground uses the admin session, so you can try it without issuing a service key.
 
+## How it works
+
+A bank submits a payment using a scoped API key and an idempotency key. The backend derives features such as recent transaction activity, requests a score from the model and applies the active risk policy. If the model is unreachable or returns an incompatible result, deterministic rules take over.
+
+```mermaid
+flowchart TD
+    Bank["Bank payment service"] -->|Screen payment| API["Node.js · Express API"]
+    API -->|Request score| ML["FastAPI · Random Forest"]
+    ML -->|Score and explanation| Policy["Versioned risk policy"]
+    API -->|ML unavailable or incompatible| Rules["Fallback rules"]
+    Rules --> Policy
+    Policy -->|Recommendation| Bank
+    Policy -->|Save assessment| DB[("PostgreSQL")]
+    Bank -->|Outcome and verified feedback| API
+    API -->|Reconcile records| DB
+    UI["React investigation console"] <-->|Review and triage| API
+```
+
+### What a score of 85 means
+
+The default policy asks the bank to verify a suspicious payment. An administrator can enable score-based declines and choose a threshold. The same score can therefore lead to different recommendations.
+
+| Risk score | Default policy | With declines enabled at 71 |
+| --- | --- | --- |
+| 0–30 | `APPROVE` | `APPROVE` |
+| 31–70 | `STEP_UP` | `STEP_UP` |
+| 71–100 | `STEP_UP` | `DECLINE` |
+
+A critical fallback safeguard can also recommend a decline. **A decline does not confirm fraud.** The screening recommendation, bank-reported payment outcome and verified fraud label are recorded separately.
+
+For example, a score of **85** triggers `STEP_UP` under the default policy and `DECLINE` under the stricter policy. Restoring the default creates a new version. Replaying a request screened under the stricter policy still returns its original decline.
+
 ## Integrate a bank service
 
 A deployment serves one bank. Each payment channel can use its own credential. Enable the bank integration and grant each credential only the scopes it needs. Keep service secrets on the bank backend.
@@ -130,8 +152,9 @@ A deployment serves one bank. Each payment channel can use its own credential. E
 | `POST /api/v1/transactions/outcome` | `OUTCOME_WRITE` | Report what happened to the payment. |
 | `POST /api/v1/transactions/feedback` | `FEEDBACK_WRITE` | Submit verified fraud or legitimacy evidence. |
 
-<details>
-<summary>Example screening response · selected fields</summary>
+### Example response
+
+Selected fields from a request that needs extra authentication.
 
 ```json
 {
@@ -149,8 +172,6 @@ A deployment serves one bank. Each payment channel can use its own credential. E
 ```
 
 The bank can request additional authentication while the payment outcome and fraud label remain unknown.
-
-</details>
 
 [Request examples and retries](docs/api/banking-integration.md) · [OpenAPI specification](docs/api/openapi.yaml) · [Credential rotation](docs/security/api-credentials.md)
 
@@ -205,3 +226,7 @@ The subshell below validates the test database with the repository’s [database
   npm test
 )
 ```
+
+---
+
+<p align="center"><strong><a href="docs/api/banking-integration.md">Banking API guide</a> &nbsp;·&nbsp; <a href="https://github.com/Yashmali39/FinGuard-AI/releases">Releases</a> &nbsp;·&nbsp; <a href="#start-here">Back to start</a></strong></p>
